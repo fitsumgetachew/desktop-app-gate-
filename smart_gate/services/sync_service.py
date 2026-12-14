@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -16,23 +15,15 @@ from smart_gate.repositories.device_repo import DeviceRepository
 from smart_gate.repositories.event_repo import EventRepository
 from smart_gate.repositories.manual_reason_repo import ManualReasonRepository
 from smart_gate.repositories.presence_repo import PresenceRepository
-from smart_gate.repositories.punch_repo import PUNCH_BATCH_LIMIT, PunchRepository
-from smart_gate.repositories.staff_repo import StaffRepository
 from smart_gate.services.api_client import ApiClient
 from smart_gate.services.auth_service import (
     AuthService,
     TransientAuthError,
     refresh_coordinator,
 )
-from smart_gate.services.face_recognition_service import (
-    encode_photo,
-    encode_to_blob,
-    face_index,
-)
 from smart_gate.services.token_store import token_store
 from smart_gate.services.vehicle_mapping import allowlist_item_to_record
 from smart_gate.utils.config import AUTH_MODE_MOCK, AUTH_MODE_PORTAL, AppConfig
-from smart_gate.utils.paths import get_staff_photo_path
 from smart_gate.utils.plates import normalize_plate
 from smart_gate.utils.time import now_ts
 
@@ -53,23 +44,6 @@ HEALTH_DEGRADED = "DEGRADED"
 # `last_error` is operator-facing text on someone else's screen: keep it short
 # and never let plate data, tokens or codes reach it.
 MAX_LAST_ERROR_CHARS = 200
-
-# Step names for the soft-fail attendance steps. These double as the prefix of
-# the operator-facing `last_error` line, so they are worded as the step, not the
-# endpoint.
-STEP_STAFF_ROSTER = "staff roster sync"
-STEP_ATTENDANCE = "attendance sync"
-
-# Photos are fetched a few per cycle rather than all at once. A 200-staff
-# enrolment is ~1000 photos, and the cost that matters is not the download but
-# the ~350 ms embedding each one needs on the gate CPU — which competes directly
-# with plate detection (5 fps) and face recognition (3 fps). Five per cycle is
-# ~1.75 s of CPU per 10 s cycle, leaving the gate responsive while a full
-# backfill still completes in well under an hour.
-MAX_PHOTO_DOWNLOADS_PER_CYCLE = 5
-
-# A slot that keeps failing must stop consuming the budget forever.
-MAX_PHOTO_DOWNLOAD_ATTEMPTS = 5
 
 DEPROVISIONED_MESSAGE = (
     "This device has been de-provisioned by an administrator. "
@@ -108,11 +82,6 @@ class SyncWorker(QtCore.QThread):
         # early heartbeat: a gate that just broke should not stay silent for the
         # rest of the 5-cycle window.
         self._last_reported_health: Optional[str] = None
-        # Attendance steps whose endpoint has answered successfully at least
-        # once this run. Until a step appears here a 404 means "not deployed
-        # yet"; afterwards the same 404 is a real fault. In memory only — a
-        # restart re-establishes it on the first good sync.
-        self._proven_endpoints: set[str] = set()
 
         # Created inside run() so the requests.Session and the sqlite
         # connection both belong to this thread and nothing else.
@@ -124,8 +93,6 @@ class SyncWorker(QtCore.QThread):
         self.reason_repo: ManualReasonRepository | None = None
         self.event_repo: EventRepository | None = None
         self.presence_repo: PresenceRepository | None = None
-        self.staff_repo: StaffRepository | None = None
-        self.punch_repo: PunchRepository | None = None
 
     def stop(self) -> None:
         self._mutex.lock()
@@ -167,12 +134,6 @@ class SyncWorker(QtCore.QThread):
         self.reason_repo = ManualReasonRepository(self._conn)
         self.event_repo = EventRepository(self._conn)
         self.presence_repo = PresenceRepository(self._conn)
-        self.staff_repo = StaffRepository(self._conn)
-        self.punch_repo = PunchRepository(self._conn)
-        # Recognition reads an in-memory snapshot; prime it from whatever
-        # the last session cached so a gate that starts offline still
-        # recognises staff.
-        face_index.load_from_repo(self.staff_repo)
         self.api = ApiClient(self._config)
         self.auth = AuthService(self.api, self.device_repo)
 
@@ -328,338 +289,6 @@ class SyncWorker(QtCore.QThread):
             removed = self.allow_repo.delete_plates(deleted)
             logger.info("Allowlist delta: %d revoked plates removed", removed)
 
-    # ------------------------------------------------------------------
-    # Staff attendance roster
-    # ------------------------------------------------------------------
-
-    def _sync_staff_roster(self, token: str) -> None:
-        """Pull the staff roster: names, plates and face embeddings.
-
-        Same delta protocol as the allowlist — ``since_version`` absent means a
-        full roster, and the stored ``version`` is the watermark for the next
-        pull. What differs is the payload: each photo carries a content hash and
-        a *freshly signed* URL, so the hash is the only thing that can tell us
-        whether the bytes changed. Comparing URLs would re-download and re-embed
-        the entire roster on every 10-second cycle.
-
-        Embedding happens here, once, at sync time (~350 ms a photo). Recognition
-        at the camera must never encode a roster photo.
-        """
-        assert self.staff_repo is not None and self.api is not None
-        since_version = self.staff_repo.get_last_version()
-        response = self.api.get_staff_roster(token, since_version)
-        version = int(response.get("version", now_ts()))
-        items = response.get("items") or []
-        deleted = [str(uid) for uid in (response.get("deleted") or []) if uid]
-
-        changed = False
-        if since_version is None:
-            # Full sync: the response is authoritative for the whole roster, so
-            # anyone missing from it is de-rostered and must stop being
-            # recognisable. Staff who *are* present still go through the
-            # hash check below, so a full sync costs zero downloads when
-            # nothing actually changed.
-            incoming = {
-                str(item.get("staff_uid"))
-                for item in items
-                if item.get("staff_uid")
-            }
-            stale = [
-                uid for uid in self.staff_repo.list_staff_uids() if uid not in incoming
-            ]
-            if stale:
-                self._evict_staff(stale)
-                changed = True
-                logger.info(
-                    "Staff roster full sync: %d de-rostered staff removed", len(stale)
-                )
-        elif deleted:
-            self._evict_staff(deleted)
-            changed = True
-            logger.info("Staff roster delta: %d staff evicted", len(deleted))
-
-        for item in items:
-            changed |= self._apply_staff_item(item, version, token)
-
-        # Photos are fetched here, a few per cycle, after all metadata has
-        # committed. Plates therefore work immediately — the
-        # car-without-attendance notice needs no face at all — while faces
-        # arrive progressively.
-        changed |= self._drain_photo_queue(token)
-
-        if items or deleted:
-            logger.info(
-                "Staff roster sync: %d updated, %d removed (version %s)",
-                len(items),
-                len(deleted),
-                version,
-            )
-        if changed:
-            # Recognition reads an immutable in-memory snapshot, so new staff
-            # only become recognisable once it is rebuilt — do it here rather
-            # than on restart.
-            face_index.load_from_repo(self.staff_repo)
-
-    def _apply_staff_item(self, item: Dict[str, Any], version: int, token: str) -> bool:
-        """Upsert one roster entry. Returns True if the embedding set changed."""
-        assert self.staff_repo is not None
-        staff_uid = str(item.get("staff_uid") or "").strip()
-        if not staff_uid:
-            logger.warning("Staff roster item without a staff_uid — skipped")
-            return False
-        full_name = str(item.get("full_name") or "").strip() or staff_uid
-
-        self.staff_repo.upsert_staff(
-            staff_uid, full_name, item.get("updated_at"), version
-        )
-        # Replaced, not merged: a plate the portal dropped must stop being
-        # attributed to this person.
-        self.staff_repo.replace_plates(staff_uid, item.get("plates") or [])
-
-        known_hashes = self.staff_repo.get_photo_hashes(staff_uid)
-        positions: List[int] = []
-        changed = False
-        for photo in item.get("photos") or []:
-            try:
-                position = int(photo.get("position") or 0)
-            except (TypeError, ValueError):
-                position = 0
-            photo_hash = str(photo.get("hash") or "").strip()
-            url = str(photo.get("url") or "").strip()
-            if position <= 0 or not photo_hash:
-                logger.warning(
-                    "Staff %s: photo slot with no position/hash — skipped", staff_uid
-                )
-                continue
-            positions.append(position)
-            if known_hashes.get(position) == photo_hash:
-                continue  # cache hit: the signed URL rotated, the bytes did not
-            if not url:
-                logger.warning(
-                    "Staff %s slot %d changed but carries no URL — skipped",
-                    staff_uid,
-                    position,
-                )
-                continue
-            # Queued, not fetched: the roster metadata commits now and the
-            # bytes follow at the pace the gate can afford.
-            self.staff_repo.queue_photo(staff_uid, position, photo_hash, url)
-
-        for position in self.staff_repo.delete_photos_except(staff_uid, positions):
-            self._remove_photo_file(staff_uid, position)
-            changed = True
-
-        # Whether this person is recognisable cannot be judged here any more:
-        # their photos are still queued at this point. _drain_photo_queue makes
-        # that call once their slots actually settle.
-        return changed
-
-    def _drain_photo_queue(self, token: str) -> bool:
-        """Fetch and embed at most a budget's worth of queued photos.
-
-        Paced on purpose. Fetching a 1000-photo enrolment in one cycle would
-        hold the sync thread for minutes and burn the CPU that plate detection
-        and face recognition need — the gate would go unresponsive exactly while
-        someone is standing at it.
-
-        Every photo commits on its own (see ``upsert_photo``), so this is
-        resumable for free: whatever did not commit is still pending next cycle,
-        and nothing that landed is fetched twice. Killing the network mid-
-        backfill costs only the photo in flight.
-
-        Returns True if any embedding changed, so the caller can rebuild the
-        recognition index.
-        """
-        assert self.staff_repo is not None
-        pending = self.staff_repo.pending_photos(
-            MAX_PHOTO_DOWNLOADS_PER_CYCLE, MAX_PHOTO_DOWNLOAD_ATTEMPTS
-        )
-        if not pending:
-            return False
-
-        changed = False
-        for row in pending:
-            staff_uid = row["staff_uid"]
-            position = int(row["position"])
-            url = row["source_url"] or ""
-            if not url:
-                self.staff_repo.mark_photo_failed(
-                    staff_uid, position, "no source URL", MAX_PHOTO_DOWNLOAD_ATTEMPTS
-                )
-                continue
-            # One bad photo must never take the rest of the queue — or the
-            # cycle — down with it.
-            try:
-                changed |= self._fetch_and_embed(
-                    staff_uid, position, row["photo_hash"], url, token
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Staff %s slot %d: photo fetch failed (%s)",
-                    staff_uid,
-                    position,
-                    type(exc).__name__,
-                )
-                self.staff_repo.mark_photo_failed(
-                    staff_uid,
-                    position,
-                    type(exc).__name__,
-                    MAX_PHOTO_DOWNLOAD_ATTEMPTS,
-                )
-
-        for staff_uid in {row["staff_uid"] for row in pending}:
-            self._warn_if_unrecognisable(staff_uid)
-
-        remaining, total = self.staff_repo.photo_queue_progress()
-        if remaining:
-            logger.info(
-                "Staff photo enrolment: %d/%d embedded, %d queued",
-                total - remaining,
-                total,
-                remaining,
-            )
-        return changed
-
-    def _warn_if_unrecognisable(self, staff_uid: str) -> None:
-        """Complain only about staff who genuinely cannot be recognised.
-
-        Three situations look alike from the gate and must not be reported
-        alike — only the last is anybody's fault:
-
-        * **no photo slots at all** — a plates-only staff member. Perfectly
-          legitimate: they still drive the car-without-attendance notice, and a
-          gate with no face camera never needed their face.
-        * **slots still queued** — mid-enrolment. Nothing is wrong yet.
-        * **slots settled, none usable** — every photo they have failed to
-          yield a face, so this gate can never recognise them. Someone has to
-          re-enrol them in the portal.
-        """
-        assert self.staff_repo is not None
-        if self.staff_repo.count_photos(staff_uid) == 0:
-            return
-        if self.staff_repo.has_pending_photos(staff_uid):
-            return
-        if self.staff_repo.count_encodings(staff_uid) > 0:
-            return
-        logger.error(
-            "Staff %s (%s) has photos but none yielded a usable face — they "
-            "cannot be recognised at this gate; re-enrol them in the portal",
-            staff_uid,
-            self.staff_repo.get_full_name(staff_uid) or staff_uid,
-        )
-
-    def _fetch_and_embed(
-        self, staff_uid: str, position: int, photo_hash: str, url: str, token: str
-    ) -> bool:
-        """Download one photo, embed it, and store both. Returns True if stored.
-
-        A download failure raises: the caller (`_drain_photo_queue`) owns the
-        attempt accounting, and the slot stays pending so the next cycle
-        retries it with a freshly issued URL.
-        """
-        assert self.staff_repo is not None and self.api is not None
-        # The URL can be a signed capability for biometric data, so nothing
-        # below ever logs it — only the slot it belongs to.
-        data = self.api.download_photo(url, token=token)
-
-        self._store_photo_file(staff_uid, position, data)
-        encoding = encode_photo(data)
-        if encoding is None:
-            # Ordinary outcome: in the reference set the profile shot produced
-            # no face. Record the hash anyway so these bytes are not fetched
-            # again every cycle.
-            logger.warning(
-                "Staff %s slot %d yielded no face encoding — stored as unusable",
-                staff_uid,
-                position,
-            )
-        self.staff_repo.upsert_photo(
-            staff_uid,
-            position,
-            photo_hash,
-            encode_to_blob(encoding) if encoding is not None else None,
-            now_ts(),
-        )
-        return True
-
-    @staticmethod
-    def _store_photo_file(staff_uid: str, position: int, data: bytes) -> None:
-        """Keep the JPEG so a future re-embedding needs no network.
-
-        Best-effort: the embedding is already stored, so a full or read-only
-        disk must not fail the sync.
-        """
-        try:
-            path = get_staff_photo_path(staff_uid, position)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        except OSError as exc:
-            logger.warning(
-                "Could not cache staff %s photo %d on disk: %s",
-                staff_uid,
-                position,
-                exc.__class__.__name__,
-            )
-
-    @staticmethod
-    def _remove_photo_file(staff_uid: str, position: int) -> None:
-        try:
-            get_staff_photo_path(staff_uid, position).unlink(missing_ok=True)
-        except OSError:
-            logger.debug("Could not remove cached photo %s/%d", staff_uid, position)
-
-    def _evict_staff(self, staff_uids: List[str]) -> None:
-        """Forget de-rostered staff completely — rows, embeddings and JPEGs.
-
-        Their queued punches stay: those are attendance already recorded and
-        still owed to the portal.
-        """
-        assert self.staff_repo is not None
-        self.staff_repo.delete_staff(staff_uids)
-        for staff_uid in staff_uids:
-            try:
-                shutil.rmtree(get_staff_photo_path(staff_uid, 1).parent, ignore_errors=True)
-            except OSError:
-                logger.debug("Could not remove cached photos for %s", staff_uid)
-
-    def _push_punches_batch(self, token: str, pending: List[sqlite3.Row]) -> None:
-        """Drain the punch queue exactly as ``_push_events_batch`` drains events."""
-        assert self.punch_repo is not None and self.api is not None
-        items = [
-            {
-                "id": row["id"],                       # idempotency key
-                "staff_uid": row["staff_uid"],
-                "punch_time": row["punch_time"],
-                "method": row["method"],
-                "confidence": row["confidence"],
-                "device_id": row["device_id"],
-                "gate_id": row["gate_id"],
-                "lane_id": row["lane_id"],
-            }
-            for row in pending
-        ]
-        response = self.api.post_attendance_batch(token, items)
-        results = response.get("results", []) or []
-        # The portal is still building this endpoint; accept whichever id key it
-        # settles on rather than silently dropping every result.
-        results_by_id = {
-            str(result.get("id") or result.get("punch_id") or result.get("event_id")): result
-            for result in results
-        }
-
-        for row in pending:
-            result = results_by_id.get(row["id"])
-            if result is None:
-                continue  # absent from the response — stays queued for next cycle
-            if result.get("ok"):
-                # `deduped` means the portal already had this id: the punch
-                # landed, so it is just as synced as a fresh one.
-                self.punch_repo.mark_synced(row["id"])
-            else:
-                error = result.get("error") or "Server rejected punch"
-                logger.warning("Punch %s rejected by server: %s", row["id"], error)
-                self.punch_repo.increment_sync_attempt(row["id"], error)
-
     def _sync_once(self) -> bool:
         """Run one full sync cycle. Returns True if authenticated and attempted."""
         if not all([self.device_repo, self.allow_repo, self.reason_repo,
@@ -719,53 +348,10 @@ class SyncWorker(QtCore.QThread):
             logger.info("Manual reasons sync failed; skipping")
             health_error = health_error or self._describe_failure("manual reasons sync", exc)
 
-        # ── Pull staff roster (soft-fail) ────────────────────────────
-        # Deliberately NOT the allowlist's defer-and-re-raise. Attendance is the
-        # station's second job; the barrier is its first. A portal problem with
-        # the staff roster must colour the heartbeat and nothing else — taking
-        # the gate offline because a face photo would not download is exactly
-        # backwards.
-        if self.staff_repo is not None and getattr(
-            self._config, "face_attendance_enabled", True
-        ):
-            try:
-                self._sync_staff_roster(token)
-                self._proven_endpoints.add(STEP_STAFF_ROSTER)
-            except Exception as exc:
-                if self._endpoint_not_deployed(STEP_STAFF_ROSTER, exc):
-                    logger.info(
-                        "Staff roster endpoint not available on this server — "
-                        "attendance sync skipped"
-                    )
-                else:
-                    logger.warning(
-                        "Staff roster sync failed (%s) — continuing", type(exc).__name__
-                    )
-                    health_error = health_error or self._describe_failure(STEP_STAFF_ROSTER, exc)
-
         # ── Push unsynced events via batch ───────────────────────────
         unsynced = self.event_repo.list_unsynced()
         if unsynced:
             self._push_events_batch(token, unsynced)
-
-        # ── Drain the punch queue (soft-fail, same reasoning) ────────
-        if self.punch_repo is not None:
-            try:
-                pending_punches = self.punch_repo.list_unsynced(PUNCH_BATCH_LIMIT)
-                if pending_punches:
-                    self._push_punches_batch(token, pending_punches)
-                    self._proven_endpoints.add(STEP_ATTENDANCE)
-            except Exception as exc:
-                if self._endpoint_not_deployed(STEP_ATTENDANCE, exc):
-                    logger.info(
-                        "Attendance endpoint not available on this server — "
-                        "punches stay queued"
-                    )
-                else:
-                    logger.warning(
-                        "Attendance sync failed (%s) — continuing", type(exc).__name__
-                    )
-                    health_error = health_error or self._describe_failure(STEP_ATTENDANCE, exc)
 
         # ── Upload pending evidence files (soft-fail) ────────────────
         try:
@@ -786,40 +372,6 @@ class SyncWorker(QtCore.QThread):
             raise deferred
 
         return True
-
-    def _endpoint_not_deployed(self, step: str, exc: BaseException) -> bool:
-        """True when this endpoint has never worked and is 404ing — not yet shipped.
-
-        The attendance endpoints are being built in parallel with this app, and
-        the reference server has neither of them. Treating that as a fault would
-        paint every gate DEGRADED for the whole build window, and a health
-        signal that is always red is one nobody reads.
-
-        The exemption lasts only **until the endpoint proves it exists**. Once a
-        step has answered successfully, ``_proven_endpoints`` remembers it and a
-        later 404 — a path typo, a stale endpoint override, a server rewrite
-        that regresses — degrades like any other status. Without that, the day
-        after the portal ships, attendance could stop syncing silently and
-        forever: a 404 deliberately does not count a sync attempt, so
-        ``MAX_SYNC_ATTEMPTS`` would never trip and punches would pile up
-        unbounded with nothing anywhere going red.
-
-        A 404 before any success is genuinely ambiguous — not-yet-deployed and
-        typo'd-from-the-start look identical from here — and is resolved in
-        favour of staying quiet. Anything other than 404 is always a real
-        failure. The allowlist is untouched by all of this: it is the gate's own
-        data, and a 404 there still degrades *and* re-raises.
-
-        Punches are never lost meanwhile; they stay queued until the endpoint
-        appears.
-        """
-        if step in self._proven_endpoints:
-            return False
-        return (
-            isinstance(exc, requests.HTTPError)
-            and exc.response is not None
-            and exc.response.status_code == 404
-        )
 
     @staticmethod
     def _describe_failure(step: str, exc: BaseException) -> str:

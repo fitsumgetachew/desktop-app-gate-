@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from smart_gate.utils.cameras import (
-    ROLE_FACE,
     ROLE_PLATE,
     CameraSource,
     camera_for_role,
@@ -36,10 +35,8 @@ DEFAULT_ENDPOINTS = {
     "DEVICES_HEARTBEAT": "/devices/heartbeat",
     "SYNC_ALLOWLIST": "/sync/allowlist",
     "SYNC_MANUAL_REASONS": "/sync/manual-reasons",
-    "SYNC_STAFF_ROSTER": "/sync/staff-roster",
     "EVENTS": "/events",
     "EVENTS_BATCH": "/events/batch",
-    "ATTENDANCE_BATCH": "/attendance/batch",
     "VEHICLES_LOOKUP": "/vehicles/lookup",
     "PERMITS_TEMPORARY": "/permits/temporary",
     "VEHICLES_REGISTER_VISITOR": "/vehicles/register-visitor",
@@ -59,10 +56,8 @@ ENDPOINT_ENV_VARS = {
     "DEVICES_HEARTBEAT": "DEVICES_HEARTBEAT_ENDPOINT",
     "SYNC_ALLOWLIST": "SYNC_ALLOWLIST_ENDPOINT",
     "SYNC_MANUAL_REASONS": "SYNC_MANUAL_REASONS_ENDPOINT",
-    "SYNC_STAFF_ROSTER": "SYNC_STAFF_ROSTER_ENDPOINT",
     "EVENTS": "EVENTS_ENDPOINT",
     "EVENTS_BATCH": "EVENTS_BATCH_ENDPOINT",
-    "ATTENDANCE_BATCH": "ATTENDANCE_BATCH_ENDPOINT",
     "VEHICLES_LOOKUP": "VEHICLES_LOOKUP_ENDPOINT",
     "PERMITS_TEMPORARY": "PERMITS_TEMPORARY_ENDPOINT",
     "VEHICLES_REGISTER_VISITOR": "VEHICLES_REGISTER_VISITOR_ENDPOINT",
@@ -102,26 +97,10 @@ class AppConfig:
     # Plate read zone: "x,y,w,h" as fractions of the frame, empty = full frame.
     # A software zoom for a camera that watches a whole yard — see utils/roi.py.
     alpr_roi: str
-    # Spoken output. TTS_VOICE is matched by substring against installed
-    # voices (pyttsx3) or an spd-say voice type; see scripts/list_voices.py.
-    tts_voice: str
-    tts_rate: int
-    tts_volume: float
-    # ── Staff face attendance ────────────────────────────────
-    # A station with no webcam, or one where the face stack failed to
-    # install, sets face_attendance_enabled=false and behaves exactly like a
-    # plain gate PC. The camera index is deliberately independent of
-    # camera_index: the ALPR camera watches the lane, this one watches a
-    # person standing at the window.
-    face_attendance_enabled: bool
-    face_camera_index: int
-    face_max_fps: float
-    face_tolerance: float
-    face_min_confidence: float
     # Every camera this station knows about, each tagged with what it is
-    # for. The scalar camera_* / face_camera_index fields above stay in
-    # sync with whichever source holds each role, so the rest of the app
-    # keeps reading exactly what it always read.
+    # for. The scalar camera_* fields above stay in sync with whichever
+    # source holds the plate role, so camera_service keeps reading exactly
+    # what it always read.
     cameras: List[CameraSource]
     endpoints: Dict[str, str]
     config_path: Path
@@ -184,41 +163,6 @@ def _parse_int(name: str, raw: str, default: int) -> int:
         return default
 
 
-def _parse_float(name: str, raw: str, default: float, low: float, high: float) -> float:
-    """Parse a float setting and clamp it into ``[low, high]``.
-
-    Same contract as :func:`_parse_int`: a typo must not stop the gate from
-    starting. The clamp matters more here than for the integers — a tolerance of
-    ``9.9`` would match every face against every staff member.
-    """
-    try:
-        value = float(str(raw).strip())
-    except (TypeError, ValueError):
-        logger.warning(
-            "Invalid value for %s: %r — falling back to %s", name, raw, default
-        )
-        return default
-    clamped = max(low, min(high, value))
-    if clamped != value:
-        logger.warning(
-            "%s=%s is outside [%s, %s] — clamped to %s", name, value, low, high, clamped
-        )
-    return clamped
-
-
-def _parse_bool(name: str, raw: str, default: bool) -> bool:
-    value = str(raw).strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    if value:
-        logger.warning(
-            "Invalid value for %s: %r — falling back to %s", name, raw, default
-        )
-    return default
-
-
 def _parse_auth_mode(raw: str) -> str:
     """Normalise AUTH_MODE, falling back to ``mock`` on anything unrecognised.
 
@@ -249,30 +193,22 @@ def load_config() -> AppConfig:
     camera_mode = get("CAMERA_MODE", "USB")
     camera_index = _parse_int("CAMERA_INDEX", get("CAMERA_INDEX", "0"), 0)
     camera_rtsp_url = get("CAMERA_RTSP_URL", "")
-    face_camera_index = max(
-        0, _parse_int("FACE_CAMERA_INDEX", get("FACE_CAMERA_INDEX", "0"), 0)
-    )
 
     # CAMERAS is the newer, richer form. A station that has never opened the
-    # new settings page has no such key, so the two-camera list its existing
+    # new settings page has no such key, so the one-camera list its existing
     # scalars imply is built instead — the upgrade must be a no-op.
     cameras = cameras_from_json(get("CAMERAS", ""))
     if not cameras:
-        cameras = default_cameras(
-            camera_mode, camera_index, camera_rtsp_url, face_camera_index
-        )
+        cameras = default_cameras(camera_mode, camera_index, camera_rtsp_url)
     else:
         # The list is authoritative once it exists: derive the scalars from it
-        # so camera_service and face_camera_service, which still read the
-        # scalars, cannot disagree with what the settings page shows.
+        # so camera_service, which still reads the scalars, cannot disagree
+        # with what the settings page shows.
         plate = camera_for_role(cameras, ROLE_PLATE)
         if plate is not None:
             camera_mode = plate.kind
             camera_index = plate.index
             camera_rtsp_url = plate.url
-        face = camera_for_role(cameras, ROLE_FACE)
-        if face is not None:
-            face_camera_index = face.index
 
     # Everything below that touches a path must see the right environment,
     # so it is activated here, in the one place every startup passes through.
@@ -309,30 +245,6 @@ def load_config() -> AppConfig:
             0, _parse_int("AUTO_ALLOW_SECONDS", get("AUTO_ALLOW_SECONDS", "5"), 5)
         ),
         alpr_roi=str(get("ALPR_ROI", "") or "").strip(),
-        tts_voice=str(get("TTS_VOICE", "") or "").strip(),
-        tts_rate=_parse_int("TTS_RATE", get("TTS_RATE", "170"), 170),
-        tts_volume=_parse_float("TTS_VOLUME", get("TTS_VOLUME", "1.0"), 1.0, 0.0, 1.0),
-        face_attendance_enabled=_parse_bool(
-            "FACE_ATTENDANCE_ENABLED", get("FACE_ATTENDANCE_ENABLED", "true"), True
-        ),
-        face_camera_index=face_camera_index,
-        # The face pipeline shares a CPU with a 640x640 ONNX detector + OCR
-        # running at 5 fps; above ~3 fps the two starve each other and both
-        # stutter. See CameraWorker.ALPR_MAX_FPS.
-        face_max_fps=_parse_float(
-            "FACE_MAX_FPS", get("FACE_MAX_FPS", "3"), 3.0, 0.5, 15.0
-        ),
-        # Defaults and floor from the department's proven live system
-        # (attendance-system/face_system: tolerance 0.5, distance-only gate).
-        # The 0.30 floor is not cosmetic: same-person distances run 0.2-0.45,
-        # so a tolerance below it rejects every real face while the camera
-        # looks perfectly healthy. A configured 0.1 did exactly that once.
-        face_tolerance=_parse_float(
-            "FACE_TOLERANCE", get("FACE_TOLERANCE", "0.50"), 0.50, 0.30, 0.60
-        ),
-        face_min_confidence=_parse_float(
-            "FACE_MIN_CONFIDENCE", get("FACE_MIN_CONFIDENCE", "45.0"), 45.0, 0.0, 100.0
-        ),
         cameras=cameras,
         endpoints=endpoints,
         config_path=config_path,
@@ -340,21 +252,18 @@ def load_config() -> AppConfig:
 
 
 def sync_camera_scalars(config: AppConfig) -> None:
-    """Make the flat camera fields agree with the assigned camera sources.
+    """Make the flat camera fields agree with the assigned camera source.
 
-    ``camera_service`` and ``face_camera_service`` still read the scalars, so
-    they are the values that actually decide which device opens. Deriving them
-    from the list — rather than asking every caller to update both — is what
-    stops the settings page showing one camera while the app opens another.
+    ``camera_service`` still reads the scalars, so they are the values that
+    actually decide which device opens. Deriving them from the list — rather
+    than asking every caller to update both — is what stops the settings page
+    showing one camera while the app opens another.
     """
     plate = camera_for_role(config.cameras, ROLE_PLATE)
     if plate is not None:
         config.camera_mode = plate.kind
         config.camera_index = plate.index
         config.camera_rtsp_url = plate.url
-    face = camera_for_role(config.cameras, ROLE_FACE)
-    if face is not None:
-        config.face_camera_index = face.index
 
 
 def save_config(config: AppConfig) -> None:
@@ -376,14 +285,6 @@ def save_config(config: AppConfig) -> None:
         f"DEVICE_NAME={config.device_name}",
         f"AUTO_ALLOW_SECONDS={config.auto_allow_seconds}",
         f"ALPR_ROI={config.alpr_roi}",
-        f"TTS_VOICE={config.tts_voice}",
-        f"TTS_RATE={config.tts_rate}",
-        f"TTS_VOLUME={config.tts_volume}",
-        f"FACE_ATTENDANCE_ENABLED={str(config.face_attendance_enabled).lower()}",
-        f"FACE_CAMERA_INDEX={config.face_camera_index}",
-        f"FACE_MAX_FPS={config.face_max_fps}",
-        f"FACE_TOLERANCE={config.face_tolerance}",
-        f"FACE_MIN_CONFIDENCE={config.face_min_confidence}",
         # Written on one line, after the scalars it supersedes, so a human
         # reading the file sees the legacy keys first and this as the detail.
         f"CAMERAS={cameras_to_json(config.cameras)}",

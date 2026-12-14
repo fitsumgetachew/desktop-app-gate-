@@ -33,9 +33,11 @@ from smart_gate.services.alpr_pipeline import (  # noqa: E402
     PlateRecognizer,
     PlateRecognizerConfig,
 )
+from smart_gate.services.camera_service import CameraWorker  # noqa: E402
 from smart_gate.utils.config import load_config  # noqa: E402
 from smart_gate.utils.paths import get_detector_model_path  # noqa: E402
 from smart_gate.utils.plates import normalize_plate  # noqa: E402
+from smart_gate.utils.roi import parse_read_zone  # noqa: E402
 
 OUT_DIR = Path("/tmp/plate_lab")
 
@@ -138,11 +140,18 @@ def run_images(folder: Path) -> int:
 
 def run_live(seconds: int) -> int:
     app_config = load_config()
-    source = app_config.camera_rtsp_url if app_config.camera_mode.upper() == "RTSP" else app_config.camera_index
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
+    # Open through the app's own capture path (RTSP over TCP, short timeouts,
+    # one-frame buffer) so the lab measures exactly what the gate will see.
+    worker = CameraWorker(
+        app_config.camera_mode, app_config.camera_index, app_config.camera_rtsp_url
+    )
+    cap = worker._open_capture()
+    if cap is None:
         print(f"could not open camera ({app_config.camera_mode})")
         return 1
+    read_zone = parse_read_zone(app_config.alpr_roi)
+    if read_zone is not None:
+        print(f"plate read zone: {app_config.alpr_roi} (same crop the app uses)")
 
     recognizer = build_recognizer()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -155,7 +164,11 @@ def run_live(seconds: int) -> int:
         if not ok:
             continue
         frames += 1
-        result = recognizer.process_frame(frame)
+        if frames == 1:
+            h, w = frame.shape[:2]
+            print(f"stream is {w}x{h} — plates need to be ~100 px wide or more in THIS frame")
+        view = read_zone.apply(frame) if read_zone is not None else frame
+        result = recognizer.process_frame(view)
         if result is not None:
             commits += 1
             stamp = time.strftime("%H:%M:%S")

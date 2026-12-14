@@ -1,15 +1,15 @@
-"""Configured camera sources and what each one is for.
+"""Configured camera sources and which one reads plates.
 
-The station used to have exactly two cameras hard-wired into the config: one
-ALPR camera (``CAMERA_MODE``/``CAMERA_INDEX``/``CAMERA_RTSP_URL``) and one face
-camera (``FACE_CAMERA_INDEX``). That works until a site has two lanes, or a
-spare webcam, or an IP camera that has not been plugged in yet — at which point
-the only way to change anything is to hand-edit a .env file on a gate PC.
+The station used to have exactly one camera hard-wired into the config
+(``CAMERA_MODE``/``CAMERA_INDEX``/``CAMERA_RTSP_URL``). That works until a site
+has a spare webcam for bench testing, or an IP camera that has not been plugged
+in yet — at which point the only way to change anything is to hand-edit a .env
+file on a gate PC.
 
 This module makes the set of cameras a list, each with a role, so the operator
-can add a source and say what it is for. The app still consumes exactly one
-camera per role today; the list is what lets that grow without another config
-migration.
+can add a source and say which one reads plates. The app runs exactly one ALPR
+pipeline, so exactly one camera holds the ``plate`` role; every other entry is
+``unused`` and simply kept for later.
 
 Pure data — no OpenCV, no Qt — so the assignment rules are testable on their own.
 """
@@ -20,19 +20,17 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
 ROLE_PLATE = "plate"
-ROLE_FACE = "face"
 ROLE_UNUSED = "unused"
-ROLES = (ROLE_PLATE, ROLE_FACE, ROLE_UNUSED)
+ROLES = (ROLE_PLATE, ROLE_UNUSED)
 
 ROLE_LABELS = {
     ROLE_PLATE: "Plate / ALPR",
-    ROLE_FACE: "Face / Attendance",
     ROLE_UNUSED: "Not used",
 }
 
@@ -102,7 +100,8 @@ class CameraSource:
         """Build from stored JSON, or ``None`` if the entry is unusable.
 
         Defensive throughout: this file is hand-editable, and one bad entry must
-        not stop the app from starting.
+        not stop the app from starting. A role this build does not know (an
+        older config may still say ``face``) becomes ``unused``.
         """
         if not isinstance(data, dict):
             return None
@@ -159,44 +158,13 @@ def dedupe_ids(cameras: Iterable[CameraSource]) -> List[CameraSource]:
     return result
 
 
-def device_key(camera: "CameraSource") -> str:
-    """What physical device this entry points at.
-
-    Two entries with the same key are the same camera, however they are named.
-    """
-    if camera.kind.upper() == KIND_RTSP:
-        return f"rtsp:{camera.url.strip().lower()}"
-    return f"usb:{camera.index}"
-
-
-def duplicate_device_roles(
-    cameras: Sequence["CameraSource"],
-) -> Optional[Tuple[str, str]]:
-    """``(role_a, role_b)`` when two roles are pointed at one camera, else None.
-
-    A USB camera can only be opened once: the second pipeline to try gets
-    nothing and its preview simply stays dark. Nothing in the capture layer can
-    fix that — the two jobs genuinely need two cameras — so the only useful
-    place to catch it is before the settings are saved.
-    """
-    seen: dict = {}
-    for camera in cameras:
-        if camera.role == ROLE_UNUSED or not camera.configured:
-            continue
-        key = device_key(camera)
-        if key in seen and seen[key] != camera.role:
-            return seen[key], camera.role
-        seen[key] = camera.role
-    return None
-
-
 def camera_for_role(
     cameras: Sequence[CameraSource], role: str
 ) -> Optional[CameraSource]:
     """The camera assigned to ``role``, or ``None``.
 
-    First match wins: the app drives one camera per role today, and the
-    assignment rules below keep that unambiguous.
+    First match wins: the app drives one camera per role, and the assignment
+    rules below keep that unambiguous.
     """
     for camera in cameras:
         if camera.role == role and camera.configured:
@@ -209,10 +177,10 @@ def assign_role(
 ) -> List[CameraSource]:
     """Give ``camera_id`` this role, taking it away from whoever had it.
 
-    Roles are exclusive because the app can only run one ALPR pipeline and one
-    face pipeline. Letting two cameras both claim "plate" would leave which one
-    actually runs down to list order — a setting that silently does nothing is
-    worse than one that is not offered.
+    The role is exclusive because the app can only run one ALPR pipeline.
+    Letting two cameras both claim "plate" would leave which one actually runs
+    down to list order — a setting that silently does nothing is worse than
+    one that is not offered.
     """
     if role not in ROLES:
         role = ROLE_UNUSED
@@ -230,9 +198,8 @@ def default_cameras(
     camera_mode: str,
     camera_index: int,
     camera_rtsp_url: str,
-    face_camera_index: int,
 ) -> List[CameraSource]:
-    """Build the two-camera list an older config implies.
+    """Build the one-camera list an older config implies.
 
     Every station upgrading from the single-camera settings lands here, so the
     result must be exactly what it was already running.
@@ -246,13 +213,5 @@ def default_cameras(
             index=max(0, int(camera_index)),
             url=camera_rtsp_url or "",
             role=ROLE_PLATE,
-        ),
-        CameraSource(
-            id="cam-face",
-            name="Attendance webcam",
-            kind=KIND_USB,
-            index=max(0, int(face_camera_index)),
-            url="",
-            role=ROLE_FACE,
         ),
     ]

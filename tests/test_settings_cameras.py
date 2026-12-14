@@ -1,8 +1,9 @@
 """The camera list in the settings page.
 
 Driven on a real ``SettingsPage`` offscreen, because the behaviour worth testing
-is the interaction between rows — assigning a role has to take it off whichever
-other row held it, and that lives in the widget wiring, not in a pure function.
+is the interaction between rows — giving the plate role to one row has to take
+it off whichever other row held it, and that lives in the widget wiring, not in
+a pure function.
 
 No camera is ever opened: the scan results are handed in directly, the same
 shape ``DiscoveryWorker`` emits.
@@ -16,14 +17,13 @@ from smart_gate.ui.settings_view import SettingsPage
 from smart_gate.utils.cameras import (
     KIND_RTSP,
     KIND_USB,
-    ROLE_FACE,
     ROLE_PLATE,
     ROLE_UNUSED,
     CameraSource,
 )
 from smart_gate.utils.config import load_config
 
-RTSP_URL = "rtsp://admin:Passw0rd@192.168.1.64:554/Streaming/Channels/102"
+RTSP_URL = "rtsp://admin:Passw0rd@192.168.1.64:554/Streaming/Channels/101"
 
 
 @pytest.fixture(scope="module")
@@ -37,7 +37,7 @@ def config(monkeypatch, tmp_path):
     cfg = load_config()
     cfg.cameras = [
         CameraSource("c1", "Lane camera", KIND_RTSP, 0, RTSP_URL, ROLE_PLATE),
-        CameraSource("c2", "Booth webcam", KIND_USB, 0, "", ROLE_FACE),
+        CameraSource("c2", "Spare webcam", KIND_USB, 0, "", ROLE_UNUSED),
     ]
     return cfg
 
@@ -58,12 +58,19 @@ def _ids(page):
     return [row.camera_id for row in page._camera_rows]
 
 
+def _pick_role(row, role):
+    combo = row.role_combo
+    combo.setCurrentIndex(
+        [combo.itemData(i) for i in range(combo.count())].index(role)
+    )
+
+
 # ── Loading ───────────────────────────────────────────────────────────
 
 
 def test_the_configured_cameras_become_rows(page):
     assert _ids(page) == ["c1", "c2"]
-    assert _roles(page) == [ROLE_PLATE, ROLE_FACE]
+    assert _roles(page) == [ROLE_PLATE, ROLE_UNUSED]
 
 
 def test_reloading_replaces_the_rows_rather_than_appending(page, config):
@@ -115,19 +122,17 @@ def test_switching_the_type_swaps_the_editor(page):
 # ── Role exclusivity ──────────────────────────────────────────────────
 
 
-def test_giving_a_role_to_one_row_takes_it_from_the_other(page):
-    """Only one ALPR pipeline and one face pipeline exist to run."""
-    page._camera_rows[1].role_combo.setCurrentIndex(list(  # -> plate
-        page._camera_rows[1].role_combo.itemData(i) for i in range(3)
-    ).index(ROLE_PLATE))
+def test_giving_the_plate_role_to_one_row_takes_it_from_the_other(page):
+    """Only one ALPR pipeline exists to run."""
+    _pick_role(page._camera_rows[1], ROLE_PLATE)
 
     assert _roles(page) == [ROLE_UNUSED, ROLE_PLATE]
 
 
 def test_setting_a_row_to_unused_leaves_the_others_alone(page):
-    page._on_role_changed("c1", ROLE_UNUSED)
+    page._on_role_changed("c2", ROLE_UNUSED)
 
-    assert _roles(page) == [ROLE_PLATE, ROLE_FACE]
+    assert _roles(page) == [ROLE_PLATE, ROLE_UNUSED]
 
 
 def test_a_role_taken_away_is_reflected_in_the_other_rows_combo(page):
@@ -147,20 +152,20 @@ def test_adding_a_usb_camera_picks_a_free_device_number(page):
     assert row.to_camera().index != 0
 
 
-def test_adding_a_camera_suggests_a_job_nothing_is_doing(page, config):
-    config.cameras = [CameraSource("only", "Webcam", KIND_USB, 0, "", ROLE_PLATE)]
+def test_adding_a_camera_suggests_the_plate_job_when_nothing_holds_it(page, config):
+    config.cameras = [CameraSource("only", "Webcam", KIND_USB, 0, "", ROLE_UNUSED)]
     page.load_from_config(config)
 
     row = page._add_camera(KIND_USB)
 
-    assert row.role == ROLE_FACE
+    assert row.role == ROLE_PLATE
 
 
-def test_adding_a_camera_when_both_jobs_are_taken_leaves_it_unassigned(page):
+def test_adding_a_camera_when_the_plate_job_is_taken_leaves_it_unassigned(page):
     row = page._add_camera(KIND_USB)
 
     assert row.role == ROLE_UNUSED
-    assert _roles(page)[:2] == [ROLE_PLATE, ROLE_FACE]   # nothing was stolen
+    assert _roles(page)[:2] == [ROLE_PLATE, ROLE_UNUSED]   # nothing was stolen
 
 
 def test_an_added_ip_camera_starts_empty_and_unconfigured(page):
@@ -188,7 +193,7 @@ def test_removing_the_last_camera_restores_the_empty_state(page):
 
 
 def test_a_scan_adds_only_cameras_that_are_not_already_configured(page):
-    """The booth webcam is already device 0; re-adding it would give the
+    """The spare webcam is already device 0; re-adding it would give the
     operator two rows fighting over one device."""
     page._on_scan_finished([DiscoveredCamera(0, 640, 480), DiscoveredCamera(2, 1280, 720)])
 
@@ -214,7 +219,7 @@ def test_a_scan_finding_only_known_cameras_says_nothing_was_added(page):
 def test_a_scan_never_disturbs_an_existing_assignment(page):
     page._on_scan_finished([DiscoveredCamera(5, 640, 480)])
 
-    assert _roles(page)[:2] == [ROLE_PLATE, ROLE_FACE]
+    assert _roles(page)[:2] == [ROLE_PLATE, ROLE_UNUSED]
 
 
 def test_a_failed_scan_reports_the_reason_without_changing_anything(page):
@@ -238,21 +243,22 @@ def test_saving_writes_the_rows_back_and_drives_the_flat_fields(page, config):
     assert saved
     result = saved[0]
     assert [c.id for c in result.cameras] == ["c1", "c2"]
+    assert result.cameras[1].index == 3
     assert result.camera_mode == KIND_RTSP
     assert result.camera_rtsp_url == RTSP_URL
-    assert result.face_camera_index == 3
 
 
-def test_saving_carries_the_attendance_settings(page):
-    page.face_attendance_enabled.setChecked(False)
-    page.face_tolerance.setValue(0.40)
+def test_saving_follows_a_reassigned_plate_role(page):
+    """Move the plate job to the webcam and the flat fields must follow it."""
+    page._camera_rows[1].index_spin.setValue(2)
+    _pick_role(page._camera_rows[1], ROLE_PLATE)
     saved = []
     page.settings_saved.connect(saved.append)
 
     page._save()
 
-    assert saved[0].face_attendance_enabled is False
-    assert saved[0].face_tolerance == pytest.approx(0.40)
+    assert saved[0].camera_mode == KIND_USB
+    assert saved[0].camera_index == 2
 
 
 def test_a_row_left_unnamed_still_saves_with_something_readable(page):
@@ -265,15 +271,15 @@ def test_a_row_left_unnamed_still_saves_with_something_readable(page):
     assert saved[0].cameras[0].name == "Camera"
 
 
-# ── Unassigned roles must not fail silently ───────────────────────────
+# ── An unassigned plate role must not fail silently ───────────────────
 
 
-def test_no_warning_when_both_jobs_are_assigned(page):
+def test_no_warning_when_a_camera_reads_plates(page):
     assert page.camera_role_warning.isHidden()
 
 
-def test_unassigning_a_role_warns_that_the_setting_will_not_take_effect(page):
-    """The services read the flat camera_* fields, which keep their last value
+def test_unassigning_the_plate_role_warns_that_the_setting_will_not_take_effect(page):
+    """The service reads the flat camera_* fields, which keep their last value
     when nothing holds the role — so the gate carries on using the old camera
     while this page says 'Not used'. Fail-safe, but silent."""
     page._camera_rows[0].set_role_silently(ROLE_UNUSED)
@@ -281,15 +287,6 @@ def test_unassigning_a_role_warns_that_the_setting_will_not_take_effect(page):
 
     assert not page.camera_role_warning.isHidden()
     assert "Plate / ALPR" in page.camera_role_warning.text()
-
-
-def test_both_roles_unassigned_names_both(page):
-    for row in page._camera_rows:
-        row.set_role_silently(ROLE_UNUSED)
-    page._refresh_role_warning()
-
-    text = page.camera_role_warning.text()
-    assert "Plate / ALPR" in text and "Face / Attendance" in text
 
 
 def test_reassigning_clears_the_warning(page):

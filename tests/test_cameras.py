@@ -1,9 +1,10 @@
 """Configured camera sources: roles, serialisation, and the legacy upgrade.
 
 Pure data — no OpenCV, no Qt. The rules worth pinning are the ones an operator
-can hit from the settings page: assigning a role must take it off whoever had
-it, a malformed config file must not stop the app, and a station upgrading from
-the old two-camera settings must end up running exactly what it ran before.
+can hit from the settings page: assigning the plate role must take it off
+whoever had it, a malformed config file must not stop the app, and a station
+upgrading from the old single-camera settings must end up running exactly what
+it ran before.
 """
 
 import pytest
@@ -11,7 +12,6 @@ import pytest
 from smart_gate.utils.cameras import (
     KIND_RTSP,
     KIND_USB,
-    ROLE_FACE,
     ROLE_PLATE,
     ROLE_UNUSED,
     CameraSource,
@@ -25,7 +25,7 @@ from smart_gate.utils.cameras import (
     new_camera_id,
 )
 
-RTSP_URL = "rtsp://admin:Passw0rd@192.168.1.64:554/Streaming/Channels/102"
+RTSP_URL = "rtsp://admin:Passw0rd@192.168.1.64:554/Streaming/Channels/101"
 
 
 def _usb(id_="c1", index=0, role=ROLE_UNUSED):
@@ -46,7 +46,7 @@ def test_the_rtsp_password_is_masked_for_display():
 
     assert "Passw0rd" not in masked
     assert "admin" not in masked
-    assert masked.endswith("/Streaming/Channels/102")
+    assert masked.endswith("/Streaming/Channels/101")
 
 
 def test_a_url_without_credentials_is_left_alone():
@@ -73,10 +73,10 @@ def test_an_ip_camera_with_no_url_says_so_rather_than_looking_configured():
 # ── Role assignment ───────────────────────────────────────────────────
 
 
-def test_assigning_a_role_takes_it_from_the_previous_holder():
-    """The app runs one ALPR pipeline and one face pipeline. Two cameras both
-    claiming 'plate' would leave the choice to list order — a setting that
-    silently does nothing is worse than one that is not offered."""
+def test_assigning_the_plate_role_takes_it_from_the_previous_holder():
+    """The app runs one ALPR pipeline. Two cameras both claiming 'plate' would
+    leave the choice to list order — a setting that silently does nothing is
+    worse than one that is not offered."""
     cameras = [_usb("a", role=ROLE_PLATE), _usb("b", index=1)]
 
     updated = assign_role(cameras, "b", ROLE_PLATE)
@@ -84,20 +84,12 @@ def test_assigning_a_role_takes_it_from_the_previous_holder():
     assert [c.role for c in updated] == [ROLE_UNUSED, ROLE_PLATE]
 
 
-def test_assigning_a_different_role_leaves_others_alone():
+def test_unassigning_does_not_disturb_anyone_else():
     cameras = [_usb("a", role=ROLE_PLATE), _usb("b", index=1)]
 
-    updated = assign_role(cameras, "b", ROLE_FACE)
+    updated = assign_role(cameras, "b", ROLE_UNUSED)
 
-    assert [c.role for c in updated] == [ROLE_PLATE, ROLE_FACE]
-
-
-def test_unassigning_does_not_disturb_anyone_else():
-    cameras = [_usb("a", role=ROLE_PLATE), _usb("b", index=1, role=ROLE_FACE)]
-
-    updated = assign_role(cameras, "a", ROLE_UNUSED)
-
-    assert [c.role for c in updated] == [ROLE_UNUSED, ROLE_FACE]
+    assert [c.role for c in updated] == [ROLE_PLATE, ROLE_UNUSED]
 
 
 def test_an_unknown_role_falls_back_to_unused():
@@ -107,10 +99,13 @@ def test_an_unknown_role_falls_back_to_unused():
 
 
 def test_camera_for_role_finds_the_assigned_one():
-    cameras = [_usb("a"), _usb("b", index=1, role=ROLE_FACE)]
+    cameras = [_usb("a"), _usb("b", index=1, role=ROLE_PLATE)]
 
-    assert camera_for_role(cameras, ROLE_FACE).id == "b"
-    assert camera_for_role(cameras, ROLE_PLATE) is None
+    assert camera_for_role(cameras, ROLE_PLATE).id == "b"
+
+
+def test_camera_for_role_is_none_when_nothing_holds_it():
+    assert camera_for_role([_usb("a"), _usb("b", index=1)], ROLE_PLATE) is None
 
 
 def test_an_unconfigured_camera_does_not_count_as_holding_its_role():
@@ -132,7 +127,7 @@ def test_the_json_form_is_a_single_line():
 
 
 def test_cameras_round_trip_through_json():
-    original = [_usb("a", 2, ROLE_FACE), _rtsp("b", RTSP_URL, ROLE_PLATE)]
+    original = [_usb("a", 2, ROLE_UNUSED), _rtsp("b", RTSP_URL, ROLE_PLATE)]
 
     restored = cameras_from_json(cameras_to_json(original))
 
@@ -159,6 +154,19 @@ def test_an_entry_with_a_bad_kind_or_role_is_repaired_not_dropped():
     assert restored[0].index == 0
 
 
+def test_a_config_from_the_attendance_build_loads_with_its_face_camera_unused():
+    """Stations that ran the face-attendance build still have a "face" entry in
+    CAMERAS. It must load, keep the plate camera, and simply park the other."""
+    restored = cameras_from_json(
+        '[{"id":"cam-plate","name":"Lane","kind":"RTSP","index":0,'
+        f'"url":"{RTSP_URL}","role":"plate"}},'
+        '{"id":"cam-face","name":"Webcam","kind":"USB","index":0,"url":"","role":"face"}]'
+    )
+
+    assert [c.role for c in restored] == [ROLE_PLATE, ROLE_UNUSED]
+    assert camera_for_role(restored, ROLE_PLATE).url == RTSP_URL
+
+
 def test_duplicate_ids_are_given_fresh_ones():
     """Ids address rows in the settings page; two rows sharing one would make
     removing a camera delete the wrong entry."""
@@ -174,19 +182,18 @@ def test_new_ids_are_unique():
 # ── Upgrading from the single-camera settings ─────────────────────────
 
 
-def test_the_legacy_usb_pair_is_reproduced_exactly():
+def test_the_legacy_usb_camera_is_reproduced_exactly():
     """Every station upgrading lands here; the result must be what it was
     already running."""
-    cameras = default_cameras("USB", 1, "", 2)
+    cameras = default_cameras("USB", 1, "")
 
+    assert len(cameras) == 1
     plate = camera_for_role(cameras, ROLE_PLATE)
-    face = camera_for_role(cameras, ROLE_FACE)
     assert (plate.kind, plate.index) == (KIND_USB, 1)
-    assert (face.kind, face.index) == (KIND_USB, 2)
 
 
 def test_a_legacy_rtsp_lane_camera_keeps_its_url():
-    cameras = default_cameras("RTSP", 0, RTSP_URL, 0)
+    cameras = default_cameras("RTSP", 0, RTSP_URL)
 
     plate = camera_for_role(cameras, ROLE_PLATE)
     assert plate.kind == KIND_RTSP
@@ -194,6 +201,6 @@ def test_a_legacy_rtsp_lane_camera_keeps_its_url():
 
 
 def test_an_unknown_legacy_mode_is_treated_as_usb():
-    cameras = default_cameras("carrier-pigeon", 0, "", 0)
+    cameras = default_cameras("carrier-pigeon", 0, "")
 
     assert camera_for_role(cameras, ROLE_PLATE).kind == KIND_USB

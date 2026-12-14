@@ -16,10 +16,8 @@ from smart_gate.ui.theme import (
 from smart_gate.ui.widgets import CopyableField
 from smart_gate.utils.cameras import (
     KIND_RTSP,
-    duplicate_device_roles,
     KIND_USB,
     KINDS,
-    ROLE_FACE,
     ROLE_LABELS,
     ROLE_PLATE,
     ROLE_UNUSED,
@@ -321,55 +319,6 @@ class SettingsPage(QtWidgets.QWidget):
 
         card_layout.addWidget(cam_group)
 
-        # ── Attendance group ─────────────────────────────────────
-        att_group = QtWidgets.QGroupBox("Staff Attendance")
-        att_form = QtWidgets.QFormLayout(att_group)
-        att_form.setSpacing(10)
-        att_form.setLabelAlignment(QtCore.Qt.AlignRight)
-
-        self.face_attendance_enabled = QtWidgets.QCheckBox(
-            "Recognise staff faces and record attendance"
-        )
-        self.face_attendance_enabled.setToolTip(
-            "Turn off on a station with no webcam, or where the face libraries\n"
-            "are not installed. The gate keeps working exactly as it does now."
-        )
-        self.face_max_fps = QtWidgets.QDoubleSpinBox()
-        self.face_max_fps.setRange(0.5, 15.0)
-        self.face_max_fps.setSingleStep(0.5)
-        self.face_max_fps.setDecimals(1)
-        self.face_max_fps.setMinimumHeight(34)
-        self.face_max_fps.setSuffix(" per second")
-        self.face_max_fps.setToolTip(
-            "How often faces are checked. The plate pipeline shares this CPU;\n"
-            "much above 3 and the two slow each other down."
-        )
-        self.face_tolerance = QtWidgets.QDoubleSpinBox()
-        # 0.30-0.60, matching the loader's clamp. This box once allowed 0.10,
-        # which rejects every real face on earth while the camera looks healthy
-        # — recognition died silently until someone measured the distances.
-        self.face_tolerance.setRange(0.30, 0.60)
-        self.face_tolerance.setSingleStep(0.05)
-        self.face_tolerance.setDecimals(2)
-        self.face_tolerance.setMinimumHeight(34)
-        self.face_tolerance.setToolTip(
-            "Lower is stricter: fewer wrong matches, more missed ones.\n"
-            "0.50 is what the university's running attendance system uses."
-        )
-        self.face_min_confidence = QtWidgets.QDoubleSpinBox()
-        self.face_min_confidence.setRange(0.0, 100.0)
-        self.face_min_confidence.setSingleStep(1.0)
-        self.face_min_confidence.setDecimals(1)
-        self.face_min_confidence.setMinimumHeight(34)
-        self.face_min_confidence.setSuffix(" %")
-
-        att_form.addRow("", self.face_attendance_enabled)
-        att_form.addRow("Check rate", self.face_max_fps)
-        att_form.addRow("Match tolerance", self.face_tolerance)
-        att_form.addRow("Minimum confidence", self.face_min_confidence)
-
-        card_layout.addWidget(att_group)
-
         # ── Storage / Sync group ─────────────────────────────────
         storage_group = QtWidgets.QGroupBox("Storage & Sync")
         stg_form = QtWidgets.QFormLayout(storage_group)
@@ -493,7 +442,7 @@ class SettingsPage(QtWidgets.QWidget):
     def _refresh_environment_hint(self, text: str = "") -> None:
         label = environment_label(text or self.api_base_url.text())
         self.environment_hint.setText(
-            f"Server: {label} — local data (cache, queues, roster, provisioning) "
+            f"Server: {label} — local data (cache, queues, provisioning) "
             "is kept separately per server."
         )
 
@@ -513,10 +462,6 @@ class SettingsPage(QtWidgets.QWidget):
         self.lane_id.setText(config.lane_id)
         self.direction.setCurrentText(config.direction)
         self._load_cameras(config.cameras)
-        self.face_attendance_enabled.setChecked(config.face_attendance_enabled)
-        self.face_max_fps.setValue(config.face_max_fps)
-        self.face_tolerance.setValue(config.face_tolerance)
-        self.face_min_confidence.setValue(config.face_min_confidence)
         self.alpr_roi.setText(config.alpr_roi)
         self.evidence_dir.setText(config.evidence_dir)
         self.sync_interval.setValue(config.sync_interval_seconds)
@@ -538,29 +483,7 @@ class SettingsPage(QtWidgets.QWidget):
         # The camera list is the source of truth; save_config derives the flat
         # camera_* fields the services actually read from whichever source
         # holds each role.
-        cameras = [row.to_camera() for row in self._camera_rows]
-        clash = duplicate_device_roles(cameras)
-        if clash:
-            # Saving this would look like a broken camera: the second pipeline
-            # to open the device gets nothing and its preview just stays dark,
-            # with no clue that the other role is holding it.
-            role_a, role_b = clash
-            QtWidgets.QMessageBox.warning(
-                self,
-                "One camera, two jobs",
-                f"The same camera is assigned to both "
-                f"{ROLE_LABELS.get(role_a, role_a)} and "
-                f"{ROLE_LABELS.get(role_b, role_b)}.\n\n"
-                "A camera can only be opened by one of them, so the other would "
-                "show nothing at all. Give each job its own camera, or set one "
-                "of them to Unused.",
-            )
-            return
-        config.cameras = cameras
-        config.face_attendance_enabled = self.face_attendance_enabled.isChecked()
-        config.face_max_fps = float(self.face_max_fps.value())
-        config.face_tolerance = float(self.face_tolerance.value())
-        config.face_min_confidence = float(self.face_min_confidence.value())
+        config.cameras = [row.to_camera() for row in self._camera_rows]
         config.alpr_roi = self.alpr_roi.text().strip()
         config.evidence_dir = self.evidence_dir.text().strip()
         config.sync_interval_seconds = int(self.sync_interval.value())
@@ -603,9 +526,9 @@ class SettingsPage(QtWidgets.QWidget):
         self._refresh_camera_placeholder()
 
     def _on_role_changed(self, camera_id: str, role: str) -> None:
-        """Roles are exclusive: the app runs one plate pipeline and one face
-        pipeline, so two cameras claiming the same job would leave the choice to
-        list order. Taking it off the previous holder makes that visible."""
+        """The plate role is exclusive: the app runs one ALPR pipeline, so two
+        cameras claiming it would leave the choice to list order. Taking it off
+        the previous holder makes that visible."""
         if role == ROLE_UNUSED:
             self._refresh_role_warning()
             return
@@ -642,11 +565,10 @@ class SettingsPage(QtWidgets.QWidget):
         return row
 
     def _suggest_role(self) -> str:
-        """Offer the first job nothing is doing yet, else leave it unassigned."""
+        """Offer the plate job if nothing is doing it yet, else leave it unassigned."""
         taken = {row.role for row in self._camera_rows}
-        for role in (ROLE_PLATE, ROLE_FACE):
-            if role not in taken:
-                return role
+        if ROLE_PLATE not in taken:
+            return ROLE_PLATE
         return ROLE_UNUSED
 
     def _refresh_camera_placeholder(self) -> None:
@@ -654,24 +576,18 @@ class SettingsPage(QtWidgets.QWidget):
         self._refresh_role_warning()
 
     def _refresh_role_warning(self) -> None:
-        """Name any job that no camera is doing."""
+        """Say so when no camera is reading plates."""
         if not self._camera_rows:
             self.camera_role_warning.hide()
             return
         assigned = {row.role for row in self._camera_rows}
-        missing = [
-            ROLE_LABELS[role]
-            for role in (ROLE_PLATE, ROLE_FACE)
-            if role not in assigned
-        ]
-        if not missing:
+        if ROLE_PLATE in assigned:
             self.camera_role_warning.hide()
             return
         self.camera_role_warning.setText(
-            "No camera is assigned to "
-            + " or ".join(missing)
-            + ". The app will keep using whichever camera it was already "
-            "using for that, so this setting will appear to do nothing."
+            f"No camera is assigned to {ROLE_LABELS[ROLE_PLATE]}. The app will "
+            "keep using whichever camera it was already using, so this setting "
+            "will appear to do nothing."
         )
         self.camera_role_warning.show()
 

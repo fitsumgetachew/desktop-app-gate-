@@ -18,20 +18,12 @@ from smart_gate.repositories.device_repo import DeviceRepository
 from smart_gate.repositories.event_repo import EventRepository
 from smart_gate.repositories.manual_reason_repo import ManualReasonRepository
 from smart_gate.repositories.presence_repo import PresenceRepository
-from smart_gate.repositories.punch_repo import PunchRepository
-from smart_gate.repositories.staff_repo import StaffRepository
 from smart_gate.models.domain import VehicleRecord
 from smart_gate.services.alarm_service import AlarmService
-from smart_gate.services import attendance_display
 from smart_gate.services.barrier_controller import (
     VisualBarrierController,
     safe_signal_open,
 )
-from smart_gate.services.car_notice import CarNoticeService
-from smart_gate.services import enrolment_status
-from smart_gate.services.face_camera_service import FaceCameraService
-from smart_gate.services.attendance_speech import AttendanceAnnouncer
-from smart_gate.services.speech_service import build_speaker
 from smart_gate.services.api_client import ApiClient
 from smart_gate.services.auth_service import SessionExpiredError
 from smart_gate.services.camera_service import CameraService
@@ -56,7 +48,6 @@ from smart_gate.ui.login_view import LoginView
 from smart_gate.ui.main_view import MainGateView
 from smart_gate.ui.registration_dialog import RegistrationDialog
 from smart_gate.ui.settings_view import SettingsPage
-from smart_gate.ui.staff_enrolment_dialog import StaffEnrolmentDialog
 from smart_gate.utils.config import AppConfig, load_config, save_config
 from smart_gate.ui.theme import SIT_STYLESHEET
 from smart_gate.utils.logging import setup_logging
@@ -390,7 +381,7 @@ class AppWindow(QtWidgets.QMainWindow):
         # One database per server environment (see utils/environment.py). A
         # station moved from UAT to production must start clean against
         # production — its own watermarks, its own queues — never carry UAT's
-        # cache along and drain UAT's punches into production's records.
+        # cache along and drain UAT's queued events into production's records.
         env_key = config.environment_key
         adopted = adopt_legacy_database(env_key)
         if adopted is not None:
@@ -409,10 +400,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.reason_repo = ManualReasonRepository(self.conn)
         self.event_repo = EventRepository(self.conn)
         self.presence_repo = PresenceRepository(self.conn)
-        # Read-only on this thread: the car notice is one indexed lookup
-        # inside the decision path, and the punch counters feed the panel.
-        self.staff_repo = StaffRepository(self.conn)
-        self.punch_repo = PunchRepository(self.conn)
 
         # UI-thread client: local device bookkeeping only. Every HTTP call is
         # made by a worker with its own ApiClient (see services/worker_context).
@@ -432,27 +419,6 @@ class AppWindow(QtWidgets.QMainWindow):
             read_zone=parse_read_zone(config.alpr_roi),
         )
 
-        # ── Staff attendance ─────────────────────────────────────────
-        # Every piece is optional. With FACE_ATTENDANCE_ENABLED=false no webcam
-        # thread is created at all and the screen falls back to today's
-        # single-column gate layout — that is the configuration a gate PC
-        # without a working dlib build runs, so it stays a first-class path.
-        self.attendance_enabled = bool(
-            getattr(config, "face_attendance_enabled", False)
-        )
-        self.face_service: FaceCameraService | None = None
-        if self.attendance_enabled:
-            self.face_service = FaceCameraService(config, self.db.db_path)
-        self.speaker = build_speaker(
-            self.attendance_enabled,
-            voice=config.tts_voice,
-            rate=config.tts_rate,
-            volume=config.tts_volume,
-        )
-        # Decides whether an outcome is worth saying out loud; the phrases
-        # themselves live in services/attendance_speech.py.
-        self.announcer = AttendanceAnnouncer()
-        self.car_notice = CarNoticeService(self.staff_repo, self.punch_repo)
         # Visual only for now; a later phase swaps in the serial transport
         # behind the same signal_open() call. See barrier_controller.
         self.barrier = VisualBarrierController()
@@ -483,7 +449,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.countdown_timer.setInterval(1000)
         self.countdown_timer.timeout.connect(self._on_countdown_tick)
         self._registration_dialog: RegistrationDialog | None = None
-        self._enrolment_dialog: StaffEnrolmentDialog | None = None
 
         self.stack = QtWidgets.QStackedWidget()
         # The SSO link carries the device_id the code is bound to, so the login
@@ -493,7 +458,7 @@ class AppWindow(QtWidgets.QMainWindow):
             portal_sso_url=config.portal_sso_url,
             device_id=self.device.device_id,
         )
-        self.main_view = MainGateView(attendance_enabled=self.attendance_enabled)
+        self.main_view = MainGateView()
         # The controller flashes the indicator through the view; wired here
         # rather than in the view so the decision path stays testable
         # without Qt.
@@ -516,8 +481,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.refresh_timer.setInterval(5000)
         self.refresh_timer.timeout.connect(self._refresh_recent_events)
         self.refresh_timer.timeout.connect(self._refresh_manual_reasons)
-        self.refresh_timer.timeout.connect(self._refresh_punch_count)
-        self.refresh_timer.timeout.connect(self._refresh_enrolment_status)
         self.refresh_timer.start()
 
         self.next_sync_at: int | None = None
@@ -544,20 +507,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.main_view.auto_allow_cancelled.connect(self._on_auto_allow_cancelled)
         self.main_view.alarm_acknowledged.connect(self._on_alarm_acknowledged)
         self.main_view.register_vehicle_requested.connect(self._open_registration_dialog)
-        self.main_view.staff_details_requested.connect(self._open_staff_enrolment)
-        if self.face_service is not None:
-            self.face_service.frame_ready.connect(
-                self.main_view.update_attendance_frame
-            )
-            self.face_service.status_changed.connect(
-                self.main_view.set_attendance_camera_status
-            )
-            self.face_service.detection_changed.connect(
-                self.main_view.set_face_detection
-            )
-            self.face_service.face_unrecognised.connect(self._on_face_unrecognised)
-            self.face_service.punch_recorded.connect(self._on_punch_recorded)
-            self.face_service.punch_suppressed.connect(self._on_punch_suppressed)
         self.settings_page.settings_saved.connect(self._on_settings_saved)
         self.settings_page.settings_cancelled.connect(self._handle_settings_cancelled)
         self._connect_sync_signals()
@@ -639,7 +588,6 @@ class AppWindow(QtWidgets.QMainWindow):
             self.main_view.show_notice(self._environment_notice)
             self._environment_notice = None
         self.camera_service.start()
-        self._start_face_service()
         if not self.sync_worker.isRunning():
             self.sync_worker.start()
         else:
@@ -984,13 +932,12 @@ class AppWindow(QtWidgets.QMainWindow):
             self._update_presence_hint(event.plate_number_final, event.direction)
         self._refresh_recent_events()
 
-        # ── Post-decision side effects ───────────────────────────────
-        # Both run AFTER the event row is committed and neither may affect it.
-        # The gate has already decided by this point; nothing below is allowed
-        # to block, delay or undo that.
+        # ── Post-decision side effect ────────────────────────────────
+        # Runs AFTER the event row is committed and may not affect it. The
+        # gate has already decided by this point; nothing below is allowed to
+        # block, delay or undo that.
         if decision == "ALLOW":
             safe_signal_open(self.barrier)
-        self._maybe_notify_missing_attendance(event)
 
         # Reset ALPR buffer and traffic-light state for the next vehicle
         self._last_ai_result = None
@@ -1008,134 +955,6 @@ class AppWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # Plate status
     # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # Staff attendance
-    # ------------------------------------------------------------------
-
-    def _load_enrolment(self):
-        """Read the roster's enrolment state. Returns (staff, summary)."""
-        staff = enrolment_status.from_rows(self.staff_repo.enrolment_rows())
-        return staff, enrolment_status.summarise(staff)
-
-    def _refresh_enrolment_status(self) -> None:
-        """Keep the strip — and the dialog, if open — current.
-
-        Cheap enough for the 5 s timer: one query with correlated sub-counts.
-        """
-        if not self.attendance_enabled:
-            return
-        try:
-            staff, summary = self._load_enrolment()
-        except Exception:
-            logger.debug("Could not read enrolment status", exc_info=True)
-            return
-        text, level = enrolment_status.headline(summary)
-        self.main_view.set_enrolment_status(text, level)
-        if self._enrolment_dialog is not None and self._enrolment_dialog.isVisible():
-            self._enrolment_dialog.set_enrolment(staff, summary)
-
-    def _open_staff_enrolment(self) -> None:
-        if self._enrolment_dialog is None:
-            self._enrolment_dialog = StaffEnrolmentDialog(self)
-            self._enrolment_dialog.refresh_requested.connect(self._sync_staff_now)
-        try:
-            staff, summary = self._load_enrolment()
-        except Exception:
-            logger.warning("Could not load staff enrolment", exc_info=True)
-            return
-        self._enrolment_dialog.set_enrolment(staff, summary)
-        self._enrolment_dialog.show()
-        self._enrolment_dialog.raise_()
-
-    def _sync_staff_now(self) -> None:
-        """Ask for a sync, then repaint once it has had a chance to land."""
-        if self.is_online:
-            if not self.sync_worker.isRunning():
-                self.sync_worker.start()
-            self.sync_worker.trigger_sync()
-        QtCore.QTimer.singleShot(1500, self._refresh_enrolment_status)
-
-    def _maybe_notify_missing_attendance(self, event: EventRecord) -> None:
-        """Remind a staff member who drove in without recording attendance.
-
-        Wrapped whole: this is a convenience bolted onto the decision path, and
-        a failure in a local lookup, a banner or a speech engine must never
-        surface as a gate error. The decision is already recorded either way.
-        """
-        if not self.attendance_enabled:
-            return
-        try:
-            notice = self.car_notice.notice_for(
-                event.plate_number_final, event.decision, event.direction
-            )
-            if notice is None:
-                return
-            self.main_view.show_attendance_notice(notice.banner_text)
-            # say() only enqueues — the speaking happens on the speech
-            # service's own thread, so the UI never waits on an utterance.
-            self.speaker.say(notice.speech_text)
-        except Exception:
-            logger.warning(
-                "Attendance reminder failed — the gate decision stands",
-                exc_info=True,
-            )
-
-    def _announce(self, status, full_name: str | None = None) -> None:
-        """Speak an outcome, if this one is worth speaking.
-
-        The announcer suppresses repeats — a face held in front of the camera
-        produces a verdict several times a second, and saying it every time is
-        how a helpful prompt turns into something staff unplug. Wrapped whole:
-        attendance must never be able to break on a speech engine.
-        """
-        try:
-            phrase = self.announcer.announce(status, full_name)
-            if phrase:
-                self.speaker.say(phrase)
-        except Exception:
-            logger.warning("Attendance announcement failed", exc_info=True)
-
-    def _on_face_unrecognised(self) -> None:
-        """A face the index could not place. Neutral, and never an alarm —
-        this is attendance, not security."""
-        self.main_view.apply_attendance_state(attendance_display.unrecognised())
-        self._announce(attendance_display.AttendanceStatus.UNRECOGNISED)
-
-    def _on_punch_recorded(self, staff_uid: str, full_name: str, punch_time: int) -> None:
-        self.main_view.apply_attendance_state(
-            attendance_display.recognised(full_name, punch_time, staff_uid)
-        )
-        self._announce(attendance_display.AttendanceStatus.RECOGNISED, full_name)
-        # They have now recorded attendance, so drop any reminder aimed at them
-        # and re-arm it for a future day.
-        self.car_notice.forget(staff_uid)
-        self.main_view.clear_attendance_notice()
-        self._refresh_punch_count()
-
-    def _on_punch_suppressed(self, staff_uid: str, full_name: str, since: int) -> None:
-        self.main_view.apply_attendance_state(
-            attendance_display.suppressed(full_name, since, staff_uid)
-        )
-        self._announce(attendance_display.AttendanceStatus.SUPPRESSED, full_name)
-
-    def _refresh_punch_count(self) -> None:
-        if not self.attendance_enabled:
-            return
-        try:
-            self.main_view.set_attendance_count(self.punch_repo.punch_count_today())
-        except Exception:
-            logger.debug("Could not refresh the attendance count", exc_info=True)
-
-    def _start_face_service(self) -> None:
-        if self.face_service is not None:
-            self.face_service.start()
-            self._refresh_punch_count()
-            self._refresh_enrolment_status()
-
-    def _stop_face_service(self) -> None:
-        if self.face_service is not None:
-            self.face_service.stop()
 
     def _assess_vehicle(self, plate: str, vehicle: VehicleRecord | None) -> PlateAssessment:
         """Resolve a plate + its cached record into a permit assessment.
@@ -1577,28 +1396,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.camera_service.start()
 
 
-    def _restart_face_service(self) -> None:
-        """Reopen the attendance webcam after a settings change.
-
-        The worker captures its config at construction, so a changed
-        FACE_CAMERA_INDEX only takes effect on a fresh one. Skipped entirely
-        when attendance is off — there is no thread to restart.
-        """
-        if not self.attendance_enabled:
-            return
-        self._stop_face_service()
-        self.face_service = FaceCameraService(self.config, self.db.db_path)
-        self.face_service.frame_ready.connect(self.main_view.update_attendance_frame)
-        self.face_service.status_changed.connect(
-            self.main_view.set_attendance_camera_status
-        )
-        self.face_service.detection_changed.connect(self.main_view.set_face_detection)
-        self.face_service.face_unrecognised.connect(self._on_face_unrecognised)
-        self.face_service.punch_recorded.connect(self._on_punch_recorded)
-        self.face_service.punch_suppressed.connect(self._on_punch_suppressed)
-        if self._has_token():
-            self.face_service.start()
-
     @staticmethod
     def _note_environment_switch(env_key: str, config: AppConfig) -> str | None:
         """Record which environment this run uses; return a notice if it changed.
@@ -1648,14 +1445,6 @@ class AppWindow(QtWidgets.QMainWindow):
         auth_mode_changed = config.auth_mode != self.login_view.auth_mode
         environment_changed = config.environment_key != self.config.environment_key
         previous_environment_label = self.config.environment_label
-        # Turning attendance on or off changes which layout the main view was
-        # built with, and rebuilding that under a live session would strand
-        # every signal AppWindow has already connected. A restart is cheap; a
-        # half-rewired screen in a guard booth is not.
-        attendance_toggled = (
-            bool(getattr(config, "face_attendance_enabled", False))
-            != self.attendance_enabled
-        )
         self.config = config
         self.api.config = config
         self.device = self.device_service.ensure_device(
@@ -1665,7 +1454,6 @@ class AppWindow(QtWidgets.QMainWindow):
         )
         self.main_view.set_gate_lane(config.gate_id, config.lane_id)
         self._restart_camera_service()
-        self._restart_face_service()
         self.sync_worker.update_config(config)
         self.sync_worker.set_interval(config.sync_interval_seconds)
         # A changed countdown length only takes effect on the next vehicle.
@@ -1673,16 +1461,15 @@ class AppWindow(QtWidgets.QMainWindow):
         self.countdown.set_seconds(config.auto_allow_seconds)
         self.login_view.set_portal_target(config.portal_sso_url, self.device.device_id)
         if environment_changed:
-            # The database, evidence folder and roster photos are bound to the
-            # environment at startup, and three worker threads hold connections
-            # to them. Swapping all of that live is exactly the kind of
+            # The database and evidence folder are bound to the environment at
+            # startup, and the worker threads hold connections to them. Swapping all of that live is exactly the kind of
             # half-switched state this partitioning exists to prevent — so the
             # new server takes effect on the next start, and says so.
             QtWidgets.QMessageBox.information(
                 self,
                 "Server changed",
                 f"The server is now {config.environment_label}.\n\n"
-                "Local data (cache, queues, roster, provisioning) is kept "
+                "Local data (cache, queues, provisioning) is kept "
                 "separately per server. Restart Smart Gate to switch to it — "
                 f"until then this session keeps using {previous_environment_label}.",
             )
@@ -1694,14 +1481,6 @@ class AppWindow(QtWidgets.QMainWindow):
                 "Restart Required",
                 "The sign-in method changed. Restart Smart Gate for the new "
                 "sign-in screen to take effect.",
-            )
-        if attendance_toggled:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Restart Required",
-                "Staff attendance was turned "
-                + ("on" if config.face_attendance_enabled else "off")
-                + ". Restart Smart Gate for the new screen layout.",
             )
         self.stack.setCurrentWidget(self.main_view)
 
@@ -1728,7 +1507,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.sync_worker = self._create_sync_worker()
         self._connect_sync_signals()
         self.camera_service.stop()
-        self._stop_face_service()
         self.stack.setCurrentWidget(self.login_view)
         self.login_view.set_status("Session expired — please sign in again.")
         QtWidgets.QMessageBox.warning(
@@ -1780,7 +1558,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self.sync_worker = self._create_sync_worker()
         self._connect_sync_signals()
         self.camera_service.stop()
-        self._stop_face_service()
         self.stack.setCurrentWidget(self.login_view)
 
     def _start_logout_worker(self) -> None:
@@ -1817,13 +1594,6 @@ class AppWindow(QtWidgets.QMainWindow):
         self._stop_countdown()
         self.alarm_service.stop()
         self.camera_service.stop()
-        self._stop_face_service()
-        # The speech thread is a daemon, but asking it to finish means a
-        # half-spoken reminder is not cut off mid-word on the way out.
-        try:
-            self.speaker.stop()
-        except Exception:
-            logger.debug("Speaker stop failed", exc_info=True)
         self.sync_worker.stop()
         if not self.sync_worker.wait(4000):
             logger.warning("Sync worker did not stop in time on exit")

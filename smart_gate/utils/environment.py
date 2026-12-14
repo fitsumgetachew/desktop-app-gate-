@@ -1,9 +1,8 @@
 """Which server this station is talking to, as a stable identity.
 
-Every piece of local state — allowlist cache, sync watermarks, staff roster and
-embeddings, the event and punch queues, device provisioning — belongs to ONE
-server. A gate pointed at UAT and then at production is talking to two
-different worlds: staff_uids mean different things, watermarks were learned
+Every piece of local state — allowlist cache, sync watermarks, the event
+queue, device provisioning — belongs to ONE server. A gate pointed at UAT and
+then at production is talking to two different worlds: watermarks were learned
 against a different clock, and a queue drained to the wrong side would write
 test decisions into permanent production records.
 

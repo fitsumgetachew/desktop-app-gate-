@@ -1,9 +1,17 @@
-# Smart Gate Desktop (Vehicle Lane MVP)
+# Smart Gate Desktop (Vehicle Lane — plate detection)
 
-Production-ready Python desktop application for University Smart Gate Vehicle Access. Built with PySide6 + OpenCV, offline-first, and bundle-ready for Linux/Windows/macOS.
+Python desktop application for University Smart Gate vehicle access. Built with
+PySide6 + OpenCV, offline-first, and bundle-ready for Linux/Windows/macOS.
+
+> **Branches.** This branch is the **plate-only** build: one lane camera, ALPR,
+> traffic-light decisions, portal sync. It contains no face recognition, staff
+> roster or attendance code. The `master` branch keeps the earlier combined
+> build (plate lane + staff face-attendance station) for reference.
 
 ## Features
-- Guard login (email + password)
+- Automatic plate reading (ALPR): YOLOv8 ONNX plate detector + PaddleOCR, with
+  a multi-frame vote before a plate is committed (`services/alpr_pipeline.py`)
+- Guard login via the SIT portal (one-time code) or email + password (mock)
 - Device identity (UUID-based) stored locally
 - Offline-first event queue + allowlist cache (SQLite)
 - Background sync: pull allowlist, push queued events
@@ -21,17 +29,6 @@ Production-ready Python desktop application for University Smart Gate Vehicle Ac
 - `smart_gate/utils` config, paths, logging
 
 ## Setup (Ubuntu)
-
-0. System packages the Python stack needs (one-time):
-
-```bash
-# dlib compiles from source on Linux (~5-10 min); it needs these:
-sudo apt install build-essential cmake
-# voice output for the attendance reminders (either works; libespeak1 is
-# what pyttsx3 loads directly, speech-dispatcher is the fallback the app
-# uses automatically when it is missing):
-sudo apt install libespeak1 espeak
-```
 
 1. Create a virtual environment and install dependencies:
 
@@ -56,10 +53,8 @@ python -m smart_gate
 ## Setup (Windows 10/11, x64) — clone and run
 
 Everything is prebuilt on Windows: **no Visual Studio, no CMake, no compiling.**
-The one rule is to use the setup script rather than `pip install -r
-requirements.txt` — a plain install would try to compile dlib from source,
-which is exactly the toolchain the script avoids (it installs the prebuilt
-`dlib-bin` wheel instead, then everything else in a dependency-safe order).
+The setup script creates the virtual environment, installs the pinned
+requirements and runs an import smoke test.
 
 1. Install once:
    - [Python 3.12 (64-bit)](https://www.python.org/downloads/) — tick
@@ -89,11 +84,8 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1
 
 Windows notes:
 
-- **Voice output works out of the box** — pyttsx3 drives the built-in Windows
-  SAPI5 voices; nothing to install (on Linux this needs espeak, see above).
-- **Webcam permission**: Settings → Privacy & security → Camera → allow
-  desktop apps to access the camera. If the attendance panel says the camera
-  is unavailable, this is the first thing to check.
+- **Webcam permission** (USB camera only): Settings → Privacy & security →
+  Camera → allow desktop apps to access the camera.
 - **First run needs internet once**: PaddleOCR downloads its OCR models
   (~15 MB) to `%USERPROFILE%\.paddleocr` on first plate read. After that the
   station runs fully offline.
@@ -183,9 +175,14 @@ Key settings in `.env` (see `.env.example` for the full, current list):
 - Events: `EVENTS_ENDPOINT`, `EVENTS_BATCH_ENDPOINT`
 - Vehicles/permits: `VEHICLES_LOOKUP_ENDPOINT`, `PERMITS_TEMPORARY_ENDPOINT`
 - `GATE_ID`, `LANE_ID`, `DIRECTION` (`ENTRY` or `EXIT`) — the gate/lane the server returns from `/devices/check` overrides the local values at sign-in
-- `CAMERA_MODE` (`USB` or `RTSP`)
-- `CAMERA_INDEX` (USB camera index)
-- `CAMERA_RTSP_URL` (RTSP URL)
+- `CAMERAS` — JSON list of cameras with roles (`plate` or `unused`); edited from
+  **Settings → Cameras**. The flat `CAMERA_MODE` / `CAMERA_INDEX` /
+  `CAMERA_RTSP_URL` keys are derived from the `plate` entry and are what the
+  camera service actually opens.
+- `ALPR_ROI` — optional read zone `x,y,w,h` (fractions 0–1) so the OCR only
+  looks where plates appear
+- `AUTO_ALLOW_SECONDS` — GREEN countdown before auto-confirm (0 disables)
+- `DEVICE_NAME` — shown in the portal's device list
 - `EVIDENCE_DIR` (optional, defaults to app data dir)
 - `SYNC_INTERVAL_SECONDS`
 - `ENV_MODE` (`DEV` or `PROD`)
@@ -280,6 +277,10 @@ Notes:
 ## Camera Selection Notes
 - USB cameras use `CAMERA_INDEX`. You may need to try `0`, `1`, etc.
 - RTSP cameras use `CAMERA_RTSP_URL`. Example: `rtsp://user:pass@ip:554/stream`
+- Hikvision: use the **main stream** (`/Streaming/Channels/101`) at 1920x1080,
+  not the sub-stream — the 640x360 sub-stream default is too small for OCR.
+- `FIELD_TEST.md` is the step-by-step checklist for a live camera test,
+  including `scripts/plate_lab.py live` for watching detections without the UI.
 
 ## Tests
 Run tests:

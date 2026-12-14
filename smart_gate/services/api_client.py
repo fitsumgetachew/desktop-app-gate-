@@ -144,74 +144,6 @@ class ApiClient:
         resp.raise_for_status()
         return resp.json()
 
-    def get_staff_roster(self, token: str, since_version: Optional[int]) -> Dict[str, Any]:
-        """GET /sync/staff-roster — the attendance roster, same delta protocol
-        as the allowlist. Each photo carries a content ``hash`` and a freshly
-        signed ``url``; only the hash is stable."""
-        params: Dict[str, Any] = {}
-        if since_version is not None:
-            params["since_version"] = since_version
-        resp = self.session.get(
-            self._url(self.config.endpoints["SYNC_STAFF_ROSTER"]),
-            params=params,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def download_photo(self, url: str, token: Optional[str] = None) -> bytes:
-        """Fetch one enrolled staff photo and return its raw bytes.
-
-        An absolute URL is a *signed* storage URL: the signature in the query
-        string is the credential, so no Authorization header is sent — exactly
-        as in the ``presigned_put`` branch of :meth:`upload_evidence`, where an
-        extra bearer header is at best ignored by S3/GCS and at worst rejected.
-        A relative URL points back at our own API and does need the token.
-
-        The URL is never logged: it is a capability granting access to
-        biometric data.
-        """
-        if url.startswith("http://") or url.startswith("https://"):
-            # Absolute: a signed storage URL. The signature is the credential
-            # and a bearer header is at best ignored, at worst rejected.
-            resp = self.session.get(url, headers={}, timeout=30)
-            resp.raise_for_status()
-            return resp.content
-
-        # Relative: our own API, so it takes the gate token. The server may
-        # answer with the bytes (200) or hand off to storage (302).
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        resp = self.session.get(
-            self._url(url),
-            headers=headers,
-            timeout=30,
-            # Followed by hand, deliberately. requests *would* strip the
-            # Authorization header on a redirect, but only when the hostname
-            # changes — a same-host hand-off (a hosting rewrite, say) keeps it
-            # and would hand the gate's bearer token to the storage layer.
-            # Doing the second hop ourselves makes that guarantee ours instead
-            # of a side effect of someone else's redirect rules.
-            allow_redirects=False,
-        )
-        # Tested on the status code, not resp.is_redirect: that property is
-        # false when the Location header is missing, so a malformed 3xx would
-        # slip past raise_for_status() (which ignores 3xx) and be returned as an
-        # empty photo — silently storing zero bytes as someone's face.
-        if 300 <= resp.status_code < 400:
-            location = resp.headers.get("Location")
-            if not location:
-                raise requests.HTTPError(
-                    "Photo redirect carried no Location header", response=resp
-                )
-            # No auth on the second hop, whatever host it points at.
-            followed = self.session.get(location, headers={}, timeout=30)
-            followed.raise_for_status()
-            return followed.content
-
-        resp.raise_for_status()
-        return resp.content
-
     # ------------------------------------------------------------------
     # Events
     # ------------------------------------------------------------------
@@ -231,28 +163,6 @@ class ApiClient:
         """POST /events/batch — submit multiple events in one request."""
         resp = self.session.post(
             self._url(self.config.endpoints["EVENTS_BATCH"]),
-            json={"items": items},
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    # ------------------------------------------------------------------
-    # Attendance
-    # ------------------------------------------------------------------
-
-    def post_attendance_batch(
-        self, token: str, items: List[Dict[str, Any]]
-    ) -> Dict[str, Any]:
-        """POST /attendance/batch — drain the punch queue.
-
-        Same per-item contract as ``/events/batch``: each result carries ``ok``,
-        the client-generated id and ``deduped``, and one bad item must not fail
-        the batch.
-        """
-        resp = self.session.post(
-            self._url(self.config.endpoints["ATTENDANCE_BATCH"]),
             json={"items": items},
             headers={"Authorization": f"Bearer {token}"},
             timeout=15,

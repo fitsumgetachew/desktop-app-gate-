@@ -4,42 +4,14 @@ from typing import List
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from smart_gate.services.attendance_display import (
-    CONFIRMATION_HOLD_MS,
-    LEVEL_IDLE,
-    LEVEL_INFO,
-    LEVEL_NEUTRAL,
-    LEVEL_OK,
-    AttendancePanelState,
-    idle as attendance_idle,
-    punch_count_text,
-)
 from smart_gate.services.decision_state import DecisionState, GateState, IDLE_STATE
-from smart_gate.services.enrolment_status import (
-    LEVEL_NEUTRAL as ENROL_NEUTRAL,
-    LEVEL_OK as ENROL_OK,
-    LEVEL_WARN as ENROL_WARN,
-)
-from smart_gate.services.face_overlay import (
-    BOX_LINE_WIDTH,
-    CORNER_LENGTH,
-    CORNER_LINE_WIDTH,
-    EMPTY_DETECTION,
-    STATE_MATCHED,
-    DetectionFrame,
-    guide_rect,
-    preview_scale,
-)
 from smart_gate.ui.theme import (
     get_logo_path,
     DAINTREE,
-    HALF_BAKED,
-    LIGHT_BLUE,
     ORANGE,
     SUCCESS,
     DANGER,
     TEXT_MUTED,
-    TEXT_SECONDARY,
     WHITE,
     YELLOW,
     STATE_BORDER_WIDTH,
@@ -71,89 +43,14 @@ _STATE_COLORS = {
     GateState.ORANGE: (STATE_ORANGE, STATE_ORANGE_SOFT),
 }
 
-
-# Attendance panel levels → colour. Deliberately parallel to _STATE_COLORS but
-# a separate table: attendance must never borrow the gate's alarm red, and
-# keeping them apart makes that structural rather than a matter of discipline.
-_ATTENDANCE_LEVEL_COLORS = {
-    LEVEL_OK: (STATE_GREEN, WHITE),
-    LEVEL_INFO: (STATE_GREEN_SOFT, DAINTREE),
-    LEVEL_NEUTRAL: (LIGHT_BLUE, TEXT_SECONDARY),
-    LEVEL_IDLE: (LIGHT_BLUE, TEXT_MUTED),
-}
-
-# Tallest the lane preview may get inside the attendance-mode sidebar. Chosen
-# so a 16:9 frame very nearly fills the column's width — a shorter cap wastes
-# most of the panel on black bars — while ALLOW/DENY stay above the fold at the
-# app's 900x560 minimum.
-SIDEBAR_PREVIEW_MAX_HEIGHT = 480
-
 # How long the "BARRIER OPEN SIGNAL" indicator stays lit.
 BARRIER_FLASH_MS = 1800
-
-# Detection runs at ~3 fps but frames arrive at ~30, so the last known boxes
-# are drawn over the frames in between. After this long with no fresh
-# detection the overlay clears itself — otherwise a box hangs in mid-air
-# after someone walks away, or freezes on screen if the pipeline dies.
-DETECTION_TTL_MS = 900
-
-# Overlay colours: green once matched, SIT orange while still tracking.
-_OVERLAY_MATCHED = STATE_GREEN
-_OVERLAY_TRACKING = ORANGE
-
-# Enrolment strip: how much of the roster this station can actually
-# recognise. Amber is the important one — it is what says the portal sent
-# staff but no photos, which otherwise only ever shows up as a camera that
-# never recognises anybody.
-_ENROLMENT_LEVEL_COLORS = {
-    ENROL_OK: (STATE_GREEN_SOFT, DAINTREE),
-    ENROL_WARN: (YELLOW, DAINTREE),
-    ENROL_NEUTRAL: (LIGHT_BLUE, TEXT_SECONDARY),
-}
-
-_ATTENDANCE_NOTICE_STYLE = (
-    f"background-color: {YELLOW}; color: {DAINTREE}; font-size: 14px;"
-    " font-weight: 700; padding: 10px 14px; border-radius: 4px;"
-)
 
 _BARRIER_SIGNAL_STYLE = (
     f"background-color: {STATE_GREEN}; color: {WHITE}; font-size: 15px;"
     " font-weight: 800; letter-spacing: 1px; padding: 8px 14px;"
     " border-radius: 4px;"
 )
-
-
-def _attendance_panel_style(background: str, foreground: str) -> str:
-    """The whole block is the colour, not just a strip of text behind it —
-    a state you can read from the doorway rather than one you have to look for."""
-    return (
-        f"QFrame#AttendancePanel {{ background-color: {background};"
-        " border-radius: 10px; }"
-    )
-
-
-def _attendance_headline_style(foreground: str) -> str:
-    """The name, sized to be the thing you see first."""
-    return (
-        f"color: {foreground}; font-size: 30px; font-weight: 800;"
-        " letter-spacing: 0.5px; background: transparent;"
-    )
-
-
-def _attendance_badge_style(background: str, foreground: str) -> str:
-    """A pill that says what happened, in words a glance can finish."""
-    return (
-        f"color: {foreground}; background-color: rgba(255,255,255,0.22);"
-        " font-size: 15px; font-weight: 800; letter-spacing: 1.5px;"
-        " padding: 6px 18px; border-radius: 14px;"
-    )
-
-
-def _attendance_state_style(background: str, foreground: str) -> str:
-    return (
-        f"background-color: {background}; color: {foreground}; font-size: 18px;"
-        " font-weight: 700; padding: 14px 16px; border-radius: 6px;"
-    )
 
 
 def _camera_frame_style(color: str | None) -> str:
@@ -182,12 +79,12 @@ def _subtext_style(soft: str, color: str) -> str:
 
 
 class MainGateView(QtWidgets.QWidget):
-    """Main operational view with SIT-branded header, QSplitter content, and
-    polished controls.  All public signals and methods keep the same
-    signature so ``AppWindow`` wiring is untouched.
+    """The gate screen: header, sync strip, lane camera with the traffic-light
+    state, plate entry and decision controls on the left, vehicle details and
+    recent events on the right.
     """
 
-    # ── Signals (unchanged) ───────────────────────────────────────
+    # ── Signals ───────────────────────────────────────────────────
     decision_requested = QtCore.Signal(str)
     capture_requested = QtCore.Signal()
     settings_requested = QtCore.Signal()
@@ -201,14 +98,10 @@ class MainGateView(QtWidgets.QWidget):
     auto_allow_cancelled = QtCore.Signal()      # STOP pressed during the green countdown
     alarm_acknowledged = QtCore.Signal()        # guard silenced the blacklist siren
     register_vehicle_requested = QtCore.Signal()  # orange state / toolbar action
-    staff_details_requested = QtCore.Signal()    # open the enrolment breakdown
 
     # ──────────────────────────────────────────────────────────────
-    def __init__(self, attendance_enabled: bool = False) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        # Defaults to False so every existing caller and test gets exactly
-        # today's single-column gate screen.
-        self._attendance_enabled = bool(attendance_enabled)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
         )
@@ -240,25 +133,11 @@ class MainGateView(QtWidgets.QWidget):
         self._state = IDLE_STATE
         self.clear_decision_state()
 
-        # ── Attendance panel state ───────────────────────────────
-        # Single-shot timers so a confirmation returns to idle on its own and
-        # the barrier indicator self-extinguishes; both are restarted rather
-        # than stacked, so a burst of events cannot leave the panel stuck.
-        self._attendance_reset_timer = QtCore.QTimer(self)
-        self._attendance_reset_timer.setSingleShot(True)
-        self._attendance_reset_timer.timeout.connect(self.clear_attendance_state)
+        # The barrier indicator self-extinguishes; restarted rather than
+        # stacked, so a burst of decisions cannot leave it stuck on.
         self._barrier_timer = QtCore.QTimer(self)
         self._barrier_timer.setSingleShot(True)
-        # Latest face boxes, plus how long ago they arrived.
-        self._detection: DetectionFrame = EMPTY_DETECTION
-        self._detection_at = QtCore.QElapsedTimer()
-        self._detection_at.start()
-        if self._attendance_enabled:
-            self._barrier_timer.timeout.connect(self.barrier_signal_label.hide)
-            self.clear_attendance_state()
-            self.set_attendance_count(0)
-        else:
-            self._barrier_timer.timeout.connect(self.barrier_signal_label.hide)
+        self._barrier_timer.timeout.connect(self.barrier_signal_label.hide)
 
     # ==============================================================
     #  Header
@@ -376,197 +255,17 @@ class MainGateView(QtWidgets.QWidget):
     #  Content – splitter with left (camera+controls) / right (table)
     # ==============================================================
     def _build_content(self) -> QtWidgets.QWidget:
-        """The main area: today's gate layout, or attendance-main + gate sidebar.
-
-        Both branches build the *same* left and right panels, once each — the
-        gate flow is re-parented, never rebuilt, so every widget and every
-        signal survives whichever layout is chosen.
-        """
-        left = self._build_left_panel()
-        right = self._build_right_panel()
-
-        if not self._attendance_enabled:
-            # Byte-identical to the pre-attendance screen. This is what every
-            # gate PC without a working face stack runs, so it is a first-class
-            # layout, not a fallback with a hole in it.
-            splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-            splitter.setHandleWidth(5)
-            splitter.setChildrenCollapsible(False)
-            splitter.setSizePolicy(
-                QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-            )
-            splitter.addWidget(left)
-            splitter.addWidget(right)
-            splitter.setStretchFactor(0, 3)
-            splitter.setStretchFactor(1, 2)
-            self.gate_sidebar = None
-            return splitter
-
-        # Attendance is the main panel; the whole gate flow becomes a column.
-        # Stacked vertically rather than side by side because the sidebar is now
-        # narrow.
-        #
-        # The preview is still capped — left to grow it eats the column and
-        # pushes ALLOW/DENY below the fold, which would make the guard scroll
-        # for every single vehicle, the one interaction that must never get
-        # slower. But with the events table gone from this column the cap can
-        # be far more generous, and it needs to be: the label is as wide as the
-        # sidebar, so a short one letterboxes the frame into a thin strip
-        # between two black bars instead of showing the lane.
-        self.camera_label.setMaximumHeight(SIDEBAR_PREVIEW_MAX_HEIGHT)
-        # Expanding, not Preferred: Preferred parks the label at its 180px
-        # minimum and hands the freed space to whatever sits below, which is
-        # exactly how the frame ended up as a thin strip between black bars.
-        # The cap above is what stops it going too far.
-        self.camera_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-
-        column = QtWidgets.QWidget()
-        column_layout = QtWidgets.QVBoxLayout(column)
-        column_layout.setContentsMargins(0, 0, 0, 0)
-        column_layout.setSpacing(8)
-        # Spare height goes to the camera panel, not below it. The events table
-        # used to absorb it, which left the preview parked at its 180px minimum
-        # and letterboxed into a strip; with the table hidden here that space
-        # would otherwise be handed to an almost-empty details box instead.
-        column_layout.addWidget(left, 1)
-        column_layout.addWidget(right, 0)
-
-        # Last resort for a genuinely tiny window: with the preview capped the
-        # column normally fits, and no scrollbar appears at all.
-        sidebar = QtWidgets.QScrollArea()
-        sidebar.setObjectName("GateSidebar")
-        sidebar.setWidget(column)
-        sidebar.setWidgetResizable(True)
-        sidebar.setFrameShape(QtWidgets.QFrame.NoFrame)
-        sidebar.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        sidebar.setMinimumWidth(360)
-        self.gate_sidebar = sidebar
-
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         splitter.setHandleWidth(5)
         splitter.setChildrenCollapsible(False)
         splitter.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
         )
-        splitter.addWidget(self._build_attendance_panel())
-        splitter.addWidget(sidebar)
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._build_right_panel())
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         return splitter
-
-    # ── Attendance panel (main) ───────────────────────────────────
-    def _build_attendance_panel(self) -> QtWidgets.QFrame:
-        panel = QtWidgets.QFrame()
-        panel.setObjectName("AttendancePanel")
-        panel.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        layout = QtWidgets.QVBoxLayout(panel)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        title_row = QtWidgets.QHBoxLayout()
-        title = QtWidgets.QLabel("Staff Attendance")
-        title.setStyleSheet(
-            f"font-size: 17px; font-weight: 700; color: {DAINTREE};"
-        )
-        title_row.addWidget(title)
-        title_row.addStretch(1)
-        self.attendance_camera_status_label = QtWidgets.QLabel("Camera: starting...")
-        self.attendance_camera_status_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 12px;"
-        )
-        title_row.addWidget(self.attendance_camera_status_label)
-        layout.addLayout(title_row)
-
-        self.attendance_camera_label = QtWidgets.QLabel("Attendance camera starting...")
-        self.attendance_camera_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.attendance_camera_label.setMinimumHeight(260)
-        self.attendance_camera_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        self.attendance_camera_label.setStyleSheet(
-            f"background-color: {DAINTREE}; color: {HALF_BAKED};"
-            " border-radius: 8px; font-size: 13px;"
-        )
-        layout.addWidget(self.attendance_camera_label, 1)
-
-        # The recognition result: the one thing a person walking up looks at.
-        # Three pieces, not one sentence. This is read at a glance, from across
-        # the room, by somebody already walking past: the name has to carry, the
-        # outcome has to be unmistakable, and the timestamp only has to be there
-        # for whoever stops to check it.
-        self.attendance_panel = QtWidgets.QFrame()
-        self.attendance_panel.setObjectName("AttendancePanel")
-        panel_box = QtWidgets.QVBoxLayout(self.attendance_panel)
-        panel_box.setContentsMargins(18, 14, 18, 14)
-        panel_box.setSpacing(8)
-
-        self.attendance_state_label = QtWidgets.QLabel("")
-        self.attendance_state_label.setObjectName("AttendanceHeadline")
-        self.attendance_state_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.attendance_state_label.setWordWrap(True)
-        panel_box.addWidget(self.attendance_state_label)
-
-        self.attendance_badge_label = QtWidgets.QLabel("")
-        self.attendance_badge_label.setObjectName("AttendanceBadge")
-        self.attendance_badge_label.setAlignment(QtCore.Qt.AlignCenter)
-        badge_row = QtWidgets.QHBoxLayout()
-        badge_row.addStretch(1)
-        badge_row.addWidget(self.attendance_badge_label)
-        badge_row.addStretch(1)
-        panel_box.addLayout(badge_row)
-
-        self.attendance_detail_label = QtWidgets.QLabel("")
-        self.attendance_detail_label.setObjectName("AttendanceDetail")
-        self.attendance_detail_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.attendance_detail_label.setWordWrap(True)
-        panel_box.addWidget(self.attendance_detail_label)
-
-        self.attendance_panel.setMinimumHeight(120)
-        layout.addWidget(self.attendance_panel)
-
-        # Car-without-attendance reminder, raised by the gate decision path.
-        self.attendance_notice_banner = QtWidgets.QLabel("")
-        self.attendance_notice_banner.setStyleSheet(_ATTENDANCE_NOTICE_STYLE)
-        self.attendance_notice_banner.setWordWrap(True)
-        self.attendance_notice_banner.setAlignment(QtCore.Qt.AlignCenter)
-        self.attendance_notice_banner.hide()
-        layout.addWidget(self.attendance_notice_banner)
-
-        self.attendance_count_label = QtWidgets.QLabel("")
-        self.attendance_count_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.attendance_count_label.setStyleSheet(
-            f"color: {TEXT_SECONDARY}; font-size: 13px; font-weight: 600;"
-        )
-        layout.addWidget(self.attendance_count_label)
-
-        # ── Enrolment strip ──────────────────────────────────────
-        # Always visible, because "how many staff can this station actually
-        # recognise" is the question behind every "Not recognised", and the
-        # answer lives in the portal rather than on this machine.
-        enrol_row = QtWidgets.QHBoxLayout()
-        enrol_row.setSpacing(8)
-        self.enrolment_label = QtWidgets.QLabel("")
-        self.enrolment_label.setWordWrap(True)
-        self.enrolment_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred
-        )
-        self.staff_details_button = QtWidgets.QPushButton("Staff…")
-        self.staff_details_button.setMinimumHeight(30)
-        self.staff_details_button.setCursor(
-            QtGui.QCursor(QtCore.Qt.PointingHandCursor)
-        )
-        self.staff_details_button.setToolTip(
-            "Which staff have been synced, and how many of their photos this "
-            "station could actually use."
-        )
-        enrol_row.addWidget(self.enrolment_label, 1)
-        enrol_row.addWidget(self.staff_details_button)
-        layout.addLayout(enrol_row)
-        return panel
 
     # ── Camera section (video + traffic-light state) ──────────────
     def _build_camera_section(self) -> QtWidgets.QFrame:
@@ -838,15 +537,6 @@ class MainGateView(QtWidgets.QWidget):
         layout.addWidget(self.events_header)
         layout.addWidget(self.events_table, 1)
 
-        if self._attendance_enabled:
-            # The gate is a narrow sidebar here and the live lane view is what
-            # the guard actually reads a plate from — an event log they can
-            # check afterwards is not worth the vertical space it costs the
-            # camera. Hidden rather than skipped so set_recent_events() keeps
-            # working and the history is still there when the sidebar is not.
-            self.events_header.hide()
-            self.events_table.hide()
-
         return panel
 
     # ==============================================================
@@ -868,13 +558,9 @@ class MainGateView(QtWidgets.QWidget):
         self.register_vehicle_button.clicked.connect(self.register_vehicle_requested.emit)
         self.register_toolbar_button.clicked.connect(self.register_vehicle_requested.emit)
         self.plate_input.returnPressed.connect(self.check_status_requested.emit)
-        if self._attendance_enabled:
-            self.staff_details_button.clicked.connect(
-                self.staff_details_requested.emit
-            )
 
     # ==============================================================
-    #  Public API (signatures unchanged)
+    #  Public API
     # ==============================================================
 
     def update_frame(self, image: QtGui.QImage) -> None:
@@ -1152,238 +838,6 @@ class MainGateView(QtWidgets.QWidget):
         self.add_temp_permit_button.setEnabled(enabled)
 
     # ==============================================================
-    #  Staff attendance panel
-    # ==============================================================
-
-    @property
-    def attendance_enabled(self) -> bool:
-        return self._attendance_enabled
-
-    def update_attendance_frame(self, image: QtGui.QImage) -> None:
-        """Repaint the webcam preview with the positioning overlay on top."""
-        if not self._attendance_enabled:
-            return
-        pixmap = QtGui.QPixmap.fromImage(image).scaled(
-            self.attendance_camera_label.size(),
-            QtCore.Qt.KeepAspectRatio,
-            QtCore.Qt.SmoothTransformation,
-        )
-        self._draw_attendance_overlay(pixmap, image.width(), image.height())
-        self.attendance_camera_label.setPixmap(pixmap)
-
-    def set_face_detection(self, detection: DetectionFrame) -> None:
-        """Take the latest boxes from the recognition pass.
-
-        Stored rather than drawn: frames arrive ten times more often than
-        detections, and the overlay has to ride along with them.
-        """
-        if not self._attendance_enabled:
-            return
-        self._detection = detection or EMPTY_DETECTION
-        self._detection_at.restart()
-
-    def _draw_attendance_overlay(
-        self, pixmap: QtGui.QPixmap, frame_width: int, frame_height: int
-    ) -> None:
-        """Draw the guide frame and any face boxes onto the scaled pixmap.
-
-        Drawing onto the already-scaled pixmap means one uniform scale factor
-        and no letterbox offset — the offset that otherwise gets forgotten and
-        puts every box a few pixels out.
-        """
-        if pixmap.isNull() or frame_width <= 0 or frame_height <= 0:
-            return
-
-        detection = self._detection
-        if self._detection_at.elapsed() > DETECTION_TTL_MS:
-            # Stale: the person left, or the pipeline stopped. Either way, do
-            # not keep drawing a box around empty air.
-            detection = EMPTY_DETECTION
-
-        scale = preview_scale(
-            frame_width, frame_height, pixmap.width(), pixmap.height()
-        )
-        painter = QtGui.QPainter(pixmap)
-        try:
-            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-            matched = detection.state == STATE_MATCHED
-            colour = QtGui.QColor(_OVERLAY_MATCHED if matched else _OVERLAY_TRACKING)
-
-            self._draw_guide(painter, frame_width, frame_height, scale, detection)
-            for index, box in enumerate(detection.boxes):
-                # Only the primary (largest) face gets the bright treatment;
-                # bystanders in the background are drawn faintly so they do not
-                # compete with the person actually being recognised.
-                self._draw_face_box(
-                    painter, box.scaled(scale), colour, primary=index == 0
-                )
-            self._draw_overlay_text(painter, pixmap, detection, colour)
-        finally:
-            painter.end()
-
-    @staticmethod
-    def _draw_guide(
-        painter: QtGui.QPainter,
-        frame_width: int,
-        frame_height: int,
-        scale: float,
-        detection: DetectionFrame,
-    ) -> None:
-        """The dashed 'stand here' frame, faded once a face is in it."""
-        guide = guide_rect(frame_width, frame_height).scaled(scale)
-        pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 70 if detection.has_face else 130))
-        pen.setWidth(BOX_LINE_WIDTH)
-        pen.setStyle(QtCore.Qt.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(QtCore.Qt.NoBrush)
-        painter.drawRoundedRect(
-            guide.left, guide.top, guide.width, guide.height, 14, 14
-        )
-
-    @staticmethod
-    def _draw_face_box(
-        painter: QtGui.QPainter, box, colour: QtGui.QColor, primary: bool
-    ) -> None:
-        """Thin rectangle plus heavier corner brackets, as on the reference
-        attendance station (live.html :: drawSingleFaceBox)."""
-        if not primary:
-            faded = QtGui.QColor(colour)
-            faded.setAlpha(90)
-            pen = QtGui.QPen(faded)
-            pen.setWidth(BOX_LINE_WIDTH)
-            painter.setPen(pen)
-            painter.drawRect(box.left, box.top, box.width, box.height)
-            return
-
-        pen = QtGui.QPen(colour)
-        pen.setWidth(BOX_LINE_WIDTH)
-        painter.setPen(pen)
-        painter.drawRect(box.left, box.top, box.width, box.height)
-
-        # Corner brackets: they read as "aligned" far better than a plain
-        # rectangle at a glance, which is the whole point of the overlay.
-        pen.setWidth(CORNER_LINE_WIDTH)
-        pen.setCapStyle(QtCore.Qt.FlatCap)
-        painter.setPen(pen)
-        length = min(CORNER_LENGTH, box.width // 2, box.height // 2)
-        left, top, right, bottom = box.left, box.top, box.right, box.bottom
-        for x, y, dx, dy in (
-            (left, top, 1, 1),
-            (right, top, -1, 1),
-            (left, bottom, 1, -1),
-            (right, bottom, -1, -1),
-        ):
-            painter.drawLine(x, y, x + dx * length, y)
-            painter.drawLine(x, y, x, y + dy * length)
-
-    @staticmethod
-    def _draw_overlay_text(
-        painter: QtGui.QPainter,
-        pixmap: QtGui.QPixmap,
-        detection: DetectionFrame,
-        colour: QtGui.QColor,
-    ) -> None:
-        """The name, or the one positioning hint, on a legible plate.
-
-        Text straight onto video is unreadable against a bright wall, so it gets
-        a translucent background rather than an outline.
-        """
-        text = detection.label or detection.hint
-        if not text:
-            return
-        font = painter.font()
-        font.setPointSize(13)
-        font.setBold(True)
-        painter.setFont(font)
-
-        metrics = QtGui.QFontMetrics(font)
-        width = metrics.horizontalAdvance(text) + 24
-        height = metrics.height() + 14
-        left = (pixmap.width() - width) // 2
-        top = pixmap.height() - height - 14
-
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor(2, 39, 47, 190))
-        painter.drawRoundedRect(left, top, width, height, 6, 6)
-        painter.setPen(QtGui.QPen(colour if detection.label else QtGui.QColor(WHITE)))
-        painter.drawText(
-            QtCore.QRect(left, top, width, height), QtCore.Qt.AlignCenter, text
-        )
-
-    def set_attendance_camera_status(self, connected: bool, message: str) -> None:
-        if not self._attendance_enabled:
-            return
-        color = SUCCESS if connected else TEXT_MUTED
-        self.attendance_camera_status_label.setStyleSheet(
-            f"color: {color}; font-size: 12px;"
-        )
-        self.attendance_camera_status_label.setText(message)
-
-    def apply_attendance_state(self, state: AttendancePanelState) -> None:
-        """Show one recognition outcome, computed by ``attendance_display``.
-
-        The wording and the level are decided there; this only paints them and
-        arms the return to idle.
-        """
-        if not self._attendance_enabled:
-            return
-        background, foreground = _ATTENDANCE_LEVEL_COLORS.get(
-            state.level, _ATTENDANCE_LEVEL_COLORS[LEVEL_IDLE]
-        )
-        self.attendance_state_label.setText(state.headline or state.text)
-        self.attendance_badge_label.setText(state.badge)
-        self.attendance_badge_label.setVisible(bool(state.badge))
-        self.attendance_detail_label.setText(state.detail)
-        self.attendance_detail_label.setVisible(bool(state.detail))
-        self.attendance_panel.setStyleSheet(
-            _attendance_panel_style(background, foreground)
-        )
-        self.attendance_state_label.setStyleSheet(
-            _attendance_headline_style(foreground)
-        )
-        self.attendance_badge_label.setStyleSheet(
-            _attendance_badge_style(background, foreground)
-        )
-        self.attendance_detail_label.setStyleSheet(
-            f"color: {foreground}; font-size: 13px; font-weight: 600;"
-            " background: transparent;"
-        )
-        if state.transient:
-            self._attendance_reset_timer.start(CONFIRMATION_HOLD_MS)
-        else:
-            self._attendance_reset_timer.stop()
-
-    def clear_attendance_state(self) -> None:
-        """Back to the idle 'Look at the camera' prompt."""
-        if not self._attendance_enabled:
-            return
-        self._attendance_reset_timer.stop()
-        state = attendance_idle()
-        background, foreground = _ATTENDANCE_LEVEL_COLORS[LEVEL_IDLE]
-        self.attendance_state_label.setText(state.text)
-        self.attendance_state_label.setStyleSheet(
-            _attendance_state_style(background, foreground)
-        )
-
-    def set_attendance_count(self, count: int) -> None:
-        if not self._attendance_enabled:
-            return
-        self.attendance_count_label.setText(punch_count_text(count))
-
-    def show_attendance_notice(self, text: str) -> None:
-        """Raise the car-without-attendance reminder."""
-        if not self._attendance_enabled or not text:
-            return
-        self.attendance_notice_banner.setText(text)
-        self.attendance_notice_banner.show()
-
-    def clear_attendance_notice(self) -> None:
-        if not self._attendance_enabled:
-            return
-        self.attendance_notice_banner.clear()
-        self.attendance_notice_banner.hide()
-
-    # ==============================================================
     #  Barrier signal (visual only)
     # ==============================================================
 
@@ -1391,16 +845,3 @@ class MainGateView(QtWidgets.QWidget):
         """Light the indicator for a moment. Safe to call repeatedly."""
         self.barrier_signal_label.show()
         self._barrier_timer.start(BARRIER_FLASH_MS)
-
-    def set_enrolment_status(self, text: str, level: str = ENROL_NEUTRAL) -> None:
-        """Show how much of the roster is usable for recognition."""
-        if not self._attendance_enabled:
-            return
-        background, foreground = _ENROLMENT_LEVEL_COLORS.get(
-            level, _ENROLMENT_LEVEL_COLORS[ENROL_NEUTRAL]
-        )
-        self.enrolment_label.setText(text)
-        self.enrolment_label.setStyleSheet(
-            f"background-color: {background}; color: {foreground}; font-size: 12px;"
-            " font-weight: 600; padding: 7px 10px; border-radius: 4px;"
-        )

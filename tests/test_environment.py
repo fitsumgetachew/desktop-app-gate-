@@ -2,8 +2,8 @@
 
 The bug this pins: one gate.db for every server meant a station moved from UAT
 to production sent production its UAT watermark, got back "nothing newer", and
-showed UAT's roster forever — and would have drained UAT's queued punches into
-production's permanent records. Isolation is structural (one database per
+showed UAT's allowlist forever — and would have drained UAT's queued events
+into production's permanent records. Isolation is structural (one database per
 environment), not row-by-row, so a queue physically cannot reach the wrong
 server.
 """
@@ -14,11 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from smart_gate.models.domain import PunchRecord
+from smart_gate.models.domain import EventRecord
 from smart_gate.repositories.allowlist_repo import AllowlistRepository
 from smart_gate.repositories.db import Database, init_db
-from smart_gate.repositories.punch_repo import PunchRepository
-from smart_gate.repositories.staff_repo import StaffRepository
+from smart_gate.repositories.event_repo import EventRepository
 from smart_gate.services.sync_service import SyncWorker
 from smart_gate.utils import paths
 from smart_gate.utils.config import load_config
@@ -101,11 +100,10 @@ def test_db_path_is_per_environment(app_data, monkeypatch, tmp_path):
     assert uat_db.name == prod_db.name == "gate.db"
 
 
-def test_evidence_and_staff_photos_follow_the_environment(app_data, monkeypatch, tmp_path):
+def test_evidence_follows_the_environment(app_data, monkeypatch, tmp_path):
     cfg = _config_for(monkeypatch, tmp_path, PROD)
     key = environment_key(PROD)
     assert f"env-{key}" in cfg.evidence_dir
-    assert f"env-{key}" in str(paths.get_staff_photo_path("stf-1", 1))
 
 
 def test_an_explicit_evidence_dir_is_honoured_as_is(app_data, monkeypatch, tmp_path):
@@ -119,15 +117,11 @@ def test_an_explicit_evidence_dir_is_honoured_as_is(app_data, monkeypatch, tmp_p
 # ── Switching environments ────────────────────────────────────────────
 
 
-class _RosterApi:
+class _AllowlistApi:
     """Records the since_version each pull asks for."""
 
     def __init__(self):
         self.since = []
-
-    def get_staff_roster(self, token, since_version):
-        self.since.append(since_version)
-        return {"version": "5000", "items": [], "deleted": []}
 
     def get_allowlist(self, token, since_version):
         self.since.append(since_version)
@@ -161,7 +155,7 @@ def test_switching_servers_starts_clean_and_returns_lossless(app_data, monkeypat
 
     worker = SyncWorker(config=load_config(), db_path=b_path, interval_seconds=10)
     worker.allow_repo = AllowlistRepository(b)
-    worker.api = _RosterApi()
+    worker.api = _AllowlistApi()
     worker._sync_allowlist("tok")
     assert worker.api.since == [None]      # absent → full sync, not UAT's watermark
     b.close()
@@ -175,19 +169,28 @@ def test_switching_servers_starts_clean_and_returns_lossless(app_data, monkeypat
     a.close()
 
 
-def test_a_punch_queued_in_one_environment_cannot_drain_to_another(app_data, monkeypatch, tmp_path):
+def _event(event_id: str) -> EventRecord:
+    return EventRecord(
+        id=event_id, event_time=1000, gate_id="g", lane_id="l", device_id="dev",
+        direction="ENTRY", plate_number_raw="AA12345", plate_number_final="AA12345",
+        confidence=None, decision="ALLOW", decision_source="MANUAL",
+        manual_by_user_id=None, manual_by_username=None, manual_reason_id=None,
+        manual_reason=None, manual_note=None, is_offline_event=True,
+        evidence_path=None, synced=False, sync_attempts=0, last_sync_error=None,
+        created_at=1000,
+    )
+
+
+def test_an_event_queued_in_one_environment_cannot_drain_to_another(app_data, monkeypatch, tmp_path):
     _config_for(monkeypatch, tmp_path, UAT)
     a = _open(paths.get_default_db_path())
-    PunchRepository(a).add_punch(PunchRecord(
-        id="p-1", staff_uid="stf-uat", punch_time=1000, method="face",
-        confidence=70.0, device_id="dev", gate_id="g", lane_id="l",
-    ))
-    assert len(PunchRepository(a).list_unsynced()) == 1
+    EventRepository(a).add_event(_event("e-uat"))
+    assert len(EventRepository(a).list_unsynced()) == 1
     a.close()
 
     _config_for(monkeypatch, tmp_path, PROD)
     b = _open(paths.get_default_db_path())
-    assert PunchRepository(b).list_unsynced() == []
+    assert EventRepository(b).list_unsynced() == []
     b.close()
 
 
@@ -206,7 +209,7 @@ def _make_legacy_db(app_data) -> Path:
     legacy = app_data / "data" / "gate.db"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     conn = _open(legacy)
-    StaffRepository(conn).upsert_staff("stf-legacy", "Legacy Person", 1000, 1000)
+    EventRepository(conn).add_event(_event("e-legacy"))
     conn.close()
     return legacy
 
@@ -221,7 +224,7 @@ def test_a_pre_partitioning_database_is_adopted_once_with_its_rows(app_data, mon
     assert adopted == paths.get_env_db_path(key)
     assert not legacy.exists()                       # moved, not copied
     conn = _open(adopted)
-    assert StaffRepository(conn).get_full_name("stf-legacy") == "Legacy Person"
+    assert [r["id"] for r in EventRepository(conn).list_unsynced()] == ["e-legacy"]
     conn.close()
 
     # Second start: nothing to adopt, nothing overwritten.
@@ -232,15 +235,14 @@ def test_adoption_never_overwrites_an_environment_that_already_has_data(app_data
     key = environment_key(PROD)
     existing = paths.get_env_db_path(key)
     conn = _open(existing)
-    StaffRepository(conn).upsert_staff("stf-prod", "Prod Person", 1000, 1000)
+    EventRepository(conn).add_event(_event("e-prod"))
     conn.close()
     legacy = _make_legacy_db(app_data)
 
     assert paths.adopt_legacy_database(key) is None
     assert legacy.exists()                            # left alone
     conn = _open(existing)
-    assert StaffRepository(conn).get_full_name("stf-prod") == "Prod Person"
-    assert StaffRepository(conn).get_full_name("stf-legacy") is None
+    assert [r["id"] for r in EventRepository(conn).list_unsynced()] == ["e-prod"]
     conn.close()
 
 
