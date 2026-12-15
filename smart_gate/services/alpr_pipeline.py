@@ -60,7 +60,10 @@ class PlateRecognizerConfig:
     # Model
     detector_path: str = "models/detector.onnx"
     detector_input_size: int = 640
-    detector_conf_threshold: float = 0.45
+    # 0.35 rather than the model's usual 0.45: a real plate at an angle or
+    # under hard sun scores 0.5-0.65 here, and the OCR confidence gate plus the
+    # multi-frame vote already reject anything that is not a plate.
+    detector_conf_threshold: float = 0.35
     detector_iou_threshold: float = 0.45
 
     # OCR
@@ -352,12 +355,30 @@ class PlateRecognizer:
         logger.info("OCR loaded: PaddleOCR v4")
 
     def _preprocess(self, frame: np.ndarray):
-        """Letterbox resize with CLAHE enhancement."""
+        """Letterbox resize with CLAHE enhancement.
+
+        Resize FIRST, then enhance: CLAHE on a 4K frame costs more than the
+        detector itself, and the detector only ever sees the 640 px version.
+
+        The downscale must be INTER_AREA. A 1080p or 4K frame shrinks 3-6x to
+        reach 640 px, and INTER_LINEAR samples only 2x2 source pixels per
+        output pixel at that ratio — the thin strokes of plate characters
+        alias into noise and the detector's confidence on a perfectly visible
+        plate drops from ~0.6 to 0.15-0.4 (measured on the gate camera).
+        INTER_AREA averages every source pixel and keeps the plate readable.
+        """
         h_orig, w_orig = frame.shape[:2]
         size = self._config.detector_input_size
 
+        # Letterbox
+        scale = min(size / w_orig, size / h_orig)
+        new_w = int(w_orig * scale)
+        new_h = int(h_orig * scale)
+        interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(frame, (new_w, new_h), interpolation=interpolation)
+
         # CLAHE enhancement
-        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB)
         l, a, b = cv2.split(lab)
         clahe = cv2.createCLAHE(
             clipLimit=self._config.clahe_clip_limit,
@@ -366,15 +387,10 @@ class PlateRecognizer:
         lab = cv2.merge([clahe.apply(l), a, b])
         enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
-        # Letterbox
-        scale = min(size / w_orig, size / h_orig)
-        new_w = int(w_orig * scale)
-        new_h = int(h_orig * scale)
-        resized = cv2.resize(enhanced, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         pad_x = (size - new_w) // 2
         pad_y = (size - new_h) // 2
         padded = cv2.copyMakeBorder(
-            resized, pad_y, size - new_h - pad_y, pad_x, size - new_w - pad_x,
+            enhanced, pad_y, size - new_h - pad_y, pad_x, size - new_w - pad_x,
             cv2.BORDER_CONSTANT, value=(114, 114, 114)
         )
 

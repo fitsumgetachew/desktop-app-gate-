@@ -14,6 +14,9 @@ from smart_gate.utils.roi import ReadZone
 logger = logging.getLogger(__name__)
 
 
+# Widest preview handed to the GUI thread; larger frames are downscaled first.
+PREVIEW_MAX_WIDTH = 1280
+
 # The detector + OCR cost far more than a frame interval, so running them on
 # every frame starves the preview. 5 analyses/second is ample for a vehicle
 # rolling up to a barrier, and the preview keeps streaming at full rate.
@@ -190,12 +193,30 @@ class CameraWorker(QtCore.QThread):
 
         Drawn on a copy — ``_last_frame`` is what evidence captures use, and an
         orange rectangle must never end up burned into an evidence photo.
+
+        The preview is capped at PREVIEW_MAX_WIDTH. The ALPR and evidence keep
+        the full frame; the on-screen video does not need 4K, and converting
+        and smooth-scaling an 8 MP image 25 times a second on the GUI thread
+        would starve everything else.
         """
-        if self.read_zone is None or frame is None:
+        if frame is None:
             return frame
         h, w = frame.shape[:2]
+        if w > PREVIEW_MAX_WIDTH:
+            scale = PREVIEW_MAX_WIDTH / w
+            frame = cv2.resize(
+                frame, (PREVIEW_MAX_WIDTH, int(h * scale)),
+                interpolation=cv2.INTER_AREA,
+            )
+            h, w = frame.shape[:2]
+            shown = frame
+        else:
+            shown = None
+        if self.read_zone is None:
+            return frame
         x1, y1, x2, y2 = self.read_zone.pixel_rect(w, h)
-        shown = frame.copy()
+        if shown is None:
+            shown = frame.copy()
         cv2.rectangle(shown, (x1, y1), (x2, y2), (0, 122, 255), 2)
         cv2.putText(
             shown, "PLATE READ ZONE", (x1 + 6, max(y1 - 8, 16)),
