@@ -379,3 +379,16 @@ def test_an_unknown_transport_is_rejected():
 def test_a_missing_serial_port_raises_a_transport_error_not_a_crash():
     with pytest.raises(TransportError):
         SerialTransport("/dev/does-not-exist-ttyUSB99").open()
+
+
+def test_stopping_during_the_connect_ping_never_reports_connected():
+    """Regression: stop() mid-handshake used to count as a PONG, so the
+    check tool printed LINK UP for a board that never answered."""
+    board = FakeController(script={"PING": None})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=2.0, ping_interval=60)
+    link.start()
+    assert wait_for(lambda: "PING" in board.sent)
+    link.stop()
+    assert not link.connected
+    assert all(connected is False for connected, _ in rec.links)

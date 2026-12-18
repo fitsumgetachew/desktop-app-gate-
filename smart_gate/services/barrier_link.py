@@ -355,13 +355,16 @@ class BarrierLink(threading.Thread):
                 # Prove the link before trusting it: a port that opens but
                 # never answers is not "connected".
                 if not self._exchange(transport, CMD_PING, announce=False):
+                    if self._stop_event.is_set():
+                        break
                     raise TransportError("no PONG after connecting")
                 self._connected.set()
                 backoff = _RECONNECT_MIN
                 self._report_link(True, f"Connected ({self.description})")
                 self._session(transport)
             except TransportError as exc:
-                self._report_link(False, f"{exc}")
+                if not self._stop_event.is_set():
+                    self._report_link(False, f"{exc}")
             except Exception as exc:  # never let the thread die silently
                 logger.exception("Barrier link crashed; reconnecting")
                 self._report_link(False, f"link error: {exc}")
@@ -418,7 +421,9 @@ class BarrierLink(threading.Thread):
                 return True
             self._report_event(line)
         if self._stop_event.is_set():
-            return True
+            # Stopping mid-exchange is not an answer. Returning True here made
+            # a link shut down during its connect PING report "Connected".
+            return False
         self._report_reply(command, None, False)
         return False
 

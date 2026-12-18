@@ -14,6 +14,11 @@ after installation, and whenever the arm "did not open".
     # No hardware yet? Prove this PC and this code over a virtual cable:
     .venv/bin/python scripts/barrier_check.py selftest
 
+    # Raw terminal: see every byte the board sends (garbage = baud mismatch),
+    # type commands by hand. Ctrl-C to quit.
+    .venv/bin/python scripts/barrier_check.py monitor --mac AA:BB:CC:DD:EE:FF
+    .venv/bin/python scripts/barrier_check.py monitor --port /dev/ttyUSB0
+
     # Stand in for the board on one end of a virtual cable (see selftest)
     .venv/bin/python scripts/barrier_check.py fake --port /dev/pts/7
 
@@ -228,6 +233,77 @@ def run_selftest() -> int:
             proc.kill()
 
 
+def run_monitor(port: str | None, baud: int, mac: str | None, channel: int) -> int:
+    """Raw two-way terminal. Prints every received chunk exactly (repr), so
+    "nothing at all" and "garbage" can be told apart, and sends what you type
+    with a newline. No protocol logic at all — this is below BarrierLink."""
+    import socket
+
+    if mac:
+        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        sock.settimeout(10)
+        log(f"connecting to {mac} channel {channel} ...")
+        sock.connect((mac, channel))
+        sock.settimeout(0.2)
+
+        def read() -> bytes:
+            try:
+                data = sock.recv(256)
+            except socket.timeout:
+                return b""
+            if not data:
+                raise TransportError("remote closed the connection")
+            return data
+
+        write = lambda b: sock.sendall(b)  # noqa: E731
+        close = sock.close
+    else:
+        import serial
+
+        ser = serial.Serial(port, baud, timeout=0.2)
+        log(f"opened {port} @ {baud} (board may reset; wait 2 s)")
+        read = lambda: ser.read(256)  # noqa: E731
+        write = lambda b: (ser.write(b), ser.flush())  # noqa: E731
+        close = ser.close
+
+    log("CONNECTED. Type a command and press Enter (PING, OPEN, STATUS). Ctrl-C quits.")
+    log("Every byte received is printed as  <- b'...'  — nothing printed = nothing received.")
+    stop = threading.Event()
+    total = {"bytes": 0}
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                data = read()
+            except Exception as exc:
+                log(f"read stopped: {exc}")
+                stop.set()
+                return
+            if data:
+                total["bytes"] += len(data)
+                log(f"  <- {data!r}")
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        for line in sys.stdin:
+            if stop.is_set():
+                break
+            text = line.strip()
+            if not text:
+                continue
+            write((text + "\n").encode("ascii", errors="replace"))
+            log(f"  -> {text!r} sent")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        thread.join(1)
+        close()
+        log(f"closed. {total['bytes']} byte(s) received in total.")
+    return 0
+
+
 def list_ports() -> int:
     from serial.tools import list_ports as lp
 
@@ -256,6 +332,11 @@ def main() -> int:
     b.add_argument("--channel", type=int, default=1)
     b.add_argument("--listen", type=int, default=10)
     sub.add_parser("selftest", help="prove this checker over a virtual cable")
+    m = sub.add_parser("monitor", help="raw two-way terminal (serial or Bluetooth)")
+    m.add_argument("--port")
+    m.add_argument("--baud", type=int, default=115200)
+    m.add_argument("--mac")
+    m.add_argument("--channel", type=int, default=1)
     f = sub.add_parser("fake", help="act as the barrier board on a serial port")
     f.add_argument("--port", required=True)
     f.add_argument("--baud", type=int, default=115200)
@@ -266,6 +347,10 @@ def main() -> int:
         return list_ports()
     if args.mode == "selftest":
         return run_selftest()
+    if args.mode == "monitor":
+        if not (args.port or args.mac):
+            parser.error("monitor needs --port or --mac")
+        return run_monitor(args.port, args.baud, args.mac, args.channel)
     if args.mode == "fake":
         log(f"FAKE BOARD on {args.port} @ {args.baud} — Ctrl-C to stop")
         try:
