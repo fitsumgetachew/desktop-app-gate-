@@ -51,6 +51,12 @@ from smart_gate.services.barrier_link import (  # noqa: E402
 
 SEQUENCE = ["PING", "STATUS", "OPEN", "STATUS"]
 
+# The link logs its own warnings; this tool already prints every outcome, so
+# silence the duplicates.
+import logging  # noqa: E402
+
+logging.getLogger("smart_gate").setLevel(logging.CRITICAL)
+
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -82,12 +88,19 @@ class Printer:
         self.events.append(line)
 
 
-def run_check(factory, listen_seconds: int) -> int:
+def run_check(factory, listen_seconds: int, wait: bool = False) -> int:
     printer = Printer()
-    link = BarrierLink(factory, listener=printer)
+    # In wait mode retry every few seconds instead of backing off to 30 s, so
+    # the test starts within moments of the other side becoming ready.
+    link = BarrierLink(factory, listener=printer, max_backoff=3.0 if wait else 30.0)
     link.start()
     try:
-        if not printer.connected.wait(15):
+        if wait:
+            log("WAITING for the board to answer. Leave this running; Ctrl-C to give up.")
+            log("Each LINK DOWN line is one attempt. It stops as soon as the board replies PONG.")
+            while not printer.connected.wait(1):
+                pass
+        elif not printer.connected.wait(15):
             log("RESULT: could not connect (see LINK DOWN above)")
             return 2
         all_ok = True
@@ -327,10 +340,12 @@ def main() -> int:
     s.add_argument("--port", required=True)
     s.add_argument("--baud", type=int, default=115200)
     s.add_argument("--listen", type=int, default=10)
+    s.add_argument("--wait", action="store_true", help="keep retrying until the board answers")
     b = sub.add_parser("bluetooth", help="check a Bluetooth Classic SPP link")
     b.add_argument("--mac", required=True)
     b.add_argument("--channel", type=int, default=1)
     b.add_argument("--listen", type=int, default=10)
+    b.add_argument("--wait", action="store_true", help="keep retrying until the board answers")
     sub.add_parser("selftest", help="prove this checker over a virtual cable")
     m = sub.add_parser("monitor", help="raw two-way terminal (serial or Bluetooth)")
     m.add_argument("--port")
@@ -359,13 +374,16 @@ def main() -> int:
             pass
         return 0
     if args.mode == "serial":
-        return run_check(lambda: SerialTransport(args.port, args.baud), args.listen)
-    return run_check(lambda: BluetoothTransport(args.mac, args.channel), args.listen)
+        return run_check(lambda: SerialTransport(args.port, args.baud), args.listen, args.wait)
+    return run_check(lambda: BluetoothTransport(args.mac, args.channel), args.listen, args.wait)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        log("stopped by you (Ctrl-C)")
+        sys.exit(130)
     except TransportError as exc:
         log(f"transport error: {exc}")
         sys.exit(2)

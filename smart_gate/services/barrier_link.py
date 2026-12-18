@@ -303,6 +303,7 @@ class BarrierLink(threading.Thread):
         ack_timeout: float = ACK_TIMEOUT,
         ping_interval: float = PING_INTERVAL,
         settle_seconds: float = 0.0,
+        max_backoff: float = _RECONNECT_MAX,
     ) -> None:
         super().__init__(name="BarrierLink", daemon=True)
         self._factory = transport_factory
@@ -310,6 +311,7 @@ class BarrierLink(threading.Thread):
         self._ack_timeout = float(ack_timeout)
         self._ping_interval = float(ping_interval)
         self._settle = float(settle_seconds)
+        self._max_backoff = float(max_backoff)
         self._queue: "queue.Queue[str]" = queue.Queue()
         self._stop_event = threading.Event()
         self._connected = threading.Event()
@@ -376,7 +378,7 @@ class BarrierLink(threading.Thread):
                 break
             self._drop_queued_commands()
             self._stop_event.wait(backoff)
-            backoff = min(backoff * 2, _RECONNECT_MAX)
+            backoff = min(backoff * 2, self._max_backoff)
 
     def _session(self, transport: LineTransport) -> None:
         """Serve commands and listen for events until the link breaks."""
