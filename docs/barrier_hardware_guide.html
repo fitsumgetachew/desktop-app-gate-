@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barrier controller handover</title>
+<meta name="claude:search" content="Hardware handover guide for the SIT Smart Gate barrier controller: how to build, flash, wire and test the ESP32 board that opens the gate barrier, over a USB cable and over Bluetooth, both two-way. Step-by-step with the command protocol, pairing steps, acceptance checklist and the reference firmware. Reads like a short technical spec sheet.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* Spec sheet: one column, numbered steps, mono for everything the wire carries. */
+  --paper:#f7f8f6; --ink:#1b2a2a; --muted:#5c6b6a; --rule:#d5dcd9;
+  --accent:#0b5b5a; --accent-soft:#e3efee; --warn:#9a3b00; --warn-soft:#fdeee3;
+  --code-bg:#eef2f1; --ok:#1d6b3a;
+  --display:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --paper:#121917; --ink:#e6ecea; --muted:#9fb0ad; --rule:#2c3a37;
+    --accent:#7fd1c9; --accent-soft:#17302d; --warn:#ffb27a; --warn-soft:#3a2415;
+    --code-bg:#1a2422; --ok:#7fd19b; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --paper:#121917; --ink:#e6ecea; --muted:#9fb0ad; --rule:#2c3a37;
+  --accent:#7fd1c9; --accent-soft:#17302d; --warn:#ffb27a; --warn-soft:#3a2415;
+  --code-bg:#1a2422; --ok:#7fd19b; color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--body);font-size:16px;line-height:1.55}
+main{max-width:760px;margin:0 auto;padding:40px 20px 80px}
+header{border-bottom:2px solid var(--accent);padding-bottom:16px;margin-bottom:28px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin:0 0 6px}
+h1{font-family:var(--display);font-size:30px;line-height:1.15;margin:0 0 8px;text-wrap:balance}
+h2{font-family:var(--display);font-size:20px;margin:40px 0 12px;padding-top:8px;text-wrap:balance}
+h2 .n{display:inline-block;min-width:30px;color:var(--accent);font-family:var(--mono);font-weight:500}
+h3{font-size:16px;margin:20px 0 8px}
+p{margin:0 0 12px;max-width:65ch}
+.lede{color:var(--muted);font-size:17px}
+ol,ul{margin:0 0 14px;padding-left:24px}
+li{margin:0 0 8px}
+li>ul,li>ol{margin-top:6px}
+code{font-family:var(--mono);font-size:.92em;background:var(--code-bg);padding:1px 5px;border-radius:3px}
+pre{font-family:var(--mono);font-size:13px;line-height:1.5;background:var(--code-bg);padding:12px 14px;border-radius:6px;overflow-x:auto;margin:8px 0 14px}
+pre code{background:none;padding:0}
+table{border-collapse:collapse;width:100%;margin:8px 0 16px;font-size:15px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+td code,th code{white-space:nowrap}
+.wrap{overflow-x:auto}
+.note{background:var(--accent-soft);border-left:4px solid var(--accent);padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0}
+.warn{background:var(--warn-soft);border-left:4px solid var(--warn);padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0}
+.warn strong{color:var(--warn)}
+.ok{color:var(--ok);font-weight:600}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media (max-width:620px){.grid2{grid-template-columns:1fr}}
+.card{border:1px solid var(--rule);border-radius:8px;padding:14px 16px}
+.card h3{margin-top:0}
+details{border:1px solid var(--rule);border-radius:8px;padding:10px 14px;margin:12px 0}
+summary{cursor:pointer;font-weight:600}
+summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.check li{list-style:none;position:relative;padding-left:4px}
+.check li::before{content:"☐";position:absolute;left:-22px;color:var(--accent)}
+footer{margin-top:48px;padding-top:14px;border-top:1px solid var(--rule);color:var(--muted);font-size:13px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <p class="eyebrow">SIT Smart Gate · hardware handover · v1.0 · 18 Dec 2026</p>
+  <h1>Barrier controller: build, connect and test</h1>
+  <p class="lede">One small board opens the barrier when the gate PC says so. It must work over a <strong>USB cable</strong> and over <strong>Bluetooth</strong>, with the same commands on both, and the link is <strong>two-way</strong>: the PC sends commands, the board answers every one and can also report on its own.</p>
+</header>
+
+<h2><span class="n">1</span>What you are building</h2>
+<p>An ESP32 with a relay. The relay's dry contact is wired across the barrier's own "open" push-button input, so the barrier's existing controller still handles the motor, safety loop and auto-close. The board only ever <em>pulses</em> that contact for 0.8 s. It never holds it.</p>
+<div class="grid2">
+  <div class="card"><h3>Parts</h3>
+    <ul>
+      <li><strong>ESP32 dev board, original ESP32 (WROOM-32 / DevKit V1).</strong> It must be the classic ESP32: the C3, S2 and S3 variants have no Bluetooth Classic and will not pair as a serial device.</li>
+      <li>1-channel 5 V relay module, opto-isolated, driven from 3.3 V logic (most "high/low trigger" modules work; set <code>RELAY_ACTIVE_HIGH</code> to match).</li>
+      <li>USB-A to micro-USB data cable, 1.5 to 3 m (a charge-only cable will not work).</li>
+      <li>Optional: two limit switches and one push button, if the barrier exposes them.</li>
+    </ul>
+  </div>
+  <div class="card"><h3>Wiring</h3>
+    <div class="wrap"><table>
+      <tr><th>ESP32</th><th>Goes to</th></tr>
+      <tr><td><code>GPIO 23</code></td><td>Relay <code>IN</code></td></tr>
+      <tr><td><code>5V</code> (VIN) / <code>GND</code></td><td>Relay <code>VCC</code> / <code>GND</code></td></tr>
+      <tr><td>Relay <code>COM</code> + <code>NO</code></td><td>Barrier "OPEN" dry-contact input (same two terminals a push button uses)</td></tr>
+      <tr><td><code>GPIO</code> of your choice + <code>GND</code></td><td>Optional: open limit switch, closed limit switch, manual button (set the pin numbers in the firmware)</td></tr>
+      <tr><td>micro-USB</td><td>Gate PC. Powers the board and is the serial link.</td></tr>
+    </table></div>
+  </div>
+</div>
+<div class="warn"><strong>Do not</strong> wire the relay to mains or to the motor. Only to the low-voltage push-button input of the barrier controller. If the barrier has no such input, stop and tell us which controller model it is.</div>
+
+<h2><span class="n">2</span>Flash the firmware</h2>
+<ol>
+  <li>Install the Arduino IDE 2.x. In <em>File → Preferences → Additional boards manager URLs</em> add <code>https://espressif.github.io/arduino-esp32/package_esp32_index.json</code>, then in <em>Boards Manager</em> install <strong>esp32 by Espressif</strong>.</li>
+  <li>Open <code>firmware/esp32_barrier/esp32_barrier.ino</code> from the Smart Gate repository (the full listing is also in the appendix below).</li>
+  <li>Set <code>DEVICE_NAME</code> to the gate: <code>SIT-BARRIER-1</code> for gate 1, <code>SIT-BARRIER-2</code> for gate 2, and so on. Set the pin numbers to match your wiring. Leave everything else.</li>
+  <li>Select <em>Tools → Board → ESP32 Dev Module</em>, the board's port, upload speed 115200, and press <strong>Upload</strong>. Hold the board's <em>BOOT</em> button if it says "Connecting…" for more than a few seconds.</li>
+  <li>Open <em>Tools → Serial Monitor</em> at <strong>115200 baud</strong>, line ending <strong>Newline</strong>. Press the board's <em>EN</em> button. You must see:
+    <pre><code>HELLO SIT-BARRIER-1 1.0</code></pre>
+    Type <code>PING</code> and press Enter. You must see <code>PONG</code>. Type <code>OPEN</code>: the relay clicks for 0.8 s and you see <code>ACK OPEN</code>.</li>
+</ol>
+
+<h2><span class="n">3</span>The protocol (same on USB and Bluetooth)</h2>
+<p>Plain ASCII text, one message per line, uppercase, lines end with <code>\n</code> (a <code>\r</code> before it is ignored). Nothing else: no binary, no checksums, no JSON.</p>
+<h3>PC asks, board answers</h3>
+<div class="wrap"><table>
+  <tr><th>PC sends</th><th>Board must reply</th><th>Meaning</th></tr>
+  <tr><td><code>PING</code></td><td><code>PONG</code></td><td>Link alive. Sent on connect and every 20 s when idle.</td></tr>
+  <tr><td><code>OPEN</code></td><td><code>ACK OPEN</code></td><td>Pulse the open contact. Reply as soon as the pulse starts, not when the arm is up.</td></tr>
+  <tr><td><code>CLOSE</code></td><td><code>ACK CLOSE</code> or <code>ERR UNKNOWN</code></td><td>Only if a close contact is fitted.</td></tr>
+  <tr><td><code>STATUS</code></td><td><code>STATUS OPEN</code> / <code>STATUS CLOSED</code> / <code>STATUS MOVING</code> / <code>STATUS UNKNOWN</code></td><td>From the limit switches. <code>UNKNOWN</code> if none are fitted.</td></tr>
+  <tr><td>anything else</td><td><code>ERR UNKNOWN</code></td><td>Never stay silent.</td></tr>
+</table></div>
+<h3>Board speaks first (the two-way part)</h3>
+<div class="wrap"><table>
+  <tr><th>Board sends</th><th>When</th></tr>
+  <tr><td><code>HELLO SIT-BARRIER-1 1.0</code></td><td>Once, on boot, to both links.</td></tr>
+  <tr><td><code>EVENT OPENED</code> / <code>EVENT CLOSED</code></td><td>A limit switch closes.</td></tr>
+  <tr><td><code>EVENT BUTTON</code></td><td>The manual button is pressed.</td></tr>
+  <tr><td><code>EVENT FAULT &lt;short text&gt;</code></td><td>Anything wrong the board can detect.</td></tr>
+</table></div>
+<div class="note">
+  <strong>Three rules the PC enforces.</strong>
+  <ol>
+    <li>Every command must be answered within <strong>3 seconds</strong>. Silence means the PC drops the link, shows the guard a red <em>NO ACK, open manually</em>, and reconnects.</li>
+    <li>Events may arrive at any moment, including between a command and its reply. The PC tells them apart by content, so always use the exact words above.</li>
+    <li>Events go out on <strong>both</strong> USB and Bluetooth, whichever is connected.</li>
+  </ol>
+</div>
+
+<h2><span class="n">4</span>Connect over the USB cable</h2>
+<ol>
+  <li>Plug the board into the gate PC. Note the port:
+    <ul>
+      <li><strong>Linux:</strong> <code>ls /dev/ttyUSB* /dev/ttyACM*</code>. If opening it says permission denied: <code>sudo usermod -aG dialout $USER</code>, then log out and in.</li>
+      <li><strong>Windows:</strong> Device Manager → Ports. If the board does not appear, install the CP210x or CH340 driver that matches the board's USB chip. Note the <code>COMx</code> number.</li>
+    </ul></li>
+  <li>From the Smart Gate folder run the checker:
+    <pre><code>.venv\Scripts\python scripts\barrier_check.py list                      # Windows
+.venv\Scripts\python scripts\barrier_check.py serial --port COM5
+
+.venv/bin/python scripts/barrier_check.py list                          # Linux
+.venv/bin/python scripts/barrier_check.py serial --port /dev/ttyUSB0</code></pre></li>
+  <li>Expected result: four lines ending in <code>OK</code>, then it listens for 10 s. Press the manual button or move the arm during that time and the matching <code>EVENT</code> line must print. The last line must read <span class="ok">ALL COMMANDS ACKNOWLEDGED</span> and the exit code must be 0.</li>
+</ol>
+
+<h2><span class="n">5</span>Connect over Bluetooth</h2>
+<p>The board advertises as <strong>Bluetooth Classic SPP</strong> (a wireless serial port) under its <code>DEVICE_NAME</code>, RFCOMM channel 1. Pair once, then the PC connects on its own at every start.</p>
+<div class="grid2">
+  <div class="card"><h3>Linux gate PC</h3>
+    <ol>
+      <li>Power the board (USB power bank is fine; no data cable needed).</li>
+      <li><pre><code>bluetoothctl
+  power on
+  scan on            # wait for SIT-BARRIER-1, note its MAC
+  pair AA:BB:CC:DD:EE:FF
+  trust AA:BB:CC:DD:EE:FF
+  scan off
+  exit</code></pre></li>
+      <li><pre><code>.venv/bin/python scripts/barrier_check.py bluetooth --mac AA:BB:CC:DD:EE:FF</code></pre></li>
+    </ol>
+  </div>
+  <div class="card"><h3>Windows gate PC</h3>
+    <ol>
+      <li>Settings → Bluetooth &amp; devices → <em>Add device</em> → Bluetooth → <strong>SIT-BARRIER-1</strong> → Pair.</li>
+      <li>Settings → Bluetooth &amp; devices → Devices → <em>More Bluetooth settings</em> → <em>COM Ports</em> tab. Note the <strong>Outgoing</strong> port for SIT-BARRIER-1, for example <code>COM7</code>.</li>
+      <li>Windows presents Bluetooth as a serial port, so test it exactly like the cable:
+        <pre><code>.venv\Scripts\python scripts\barrier_check.py serial --port COM7</code></pre></li>
+    </ol>
+  </div>
+</div>
+<p>Expected result is identical to USB: four <code>OK</code> lines, your <code>EVENT</code> appears while it listens, <span class="ok">ALL COMMANDS ACKNOWLEDGED</span>. Walk 10 m away with the board and repeat to confirm range at the real mounting spot.</p>
+<div class="note"><strong>Both at once.</strong> The firmware serves USB and Bluetooth simultaneously. The PC uses one at a time (whichever is configured), so install the cable as the primary link where the run is under 3 m and keep Bluetooth as the alternative for a booth that cannot be cabled.</div>
+
+<h2><span class="n">6</span>Point the gate app at the board</h2>
+<p>In Smart Gate open <em>Settings → Barrier Controller</em> and choose the connection, or set it in the <code>.env</code> file next to the app:</p>
+<div class="grid2">
+  <div class="card"><h3>USB cable, or a Windows Bluetooth COM port</h3>
+<pre><code>BARRIER_TRANSPORT=serial
+BARRIER_SERIAL_PORT=/dev/ttyUSB0   # or COM5 / COM7
+BARRIER_BAUD=115200</code></pre></div>
+  <div class="card"><h3>Bluetooth direct (Linux)</h3>
+<pre><code>BARRIER_TRANSPORT=bluetooth
+BARRIER_BT_MAC=AA:BB:CC:DD:EE:FF
+BARRIER_BT_CHANNEL=1</code></pre></div>
+</div>
+<p>Save, and the status strip under the header shows <code>Barrier: Connected (USB /dev/ttyUSB0 @ 115200)</code>. From then on every ALLOW sends <code>OPEN</code>, the strip shows <code>Barrier: OPEN acknowledged</code>, and any <code>EVENT</code> from the board replaces that text as it arrives. A missed acknowledgement shows red: <code>Barrier: NO ACK for OPEN, open manually</code>.</p>
+
+<h2><span class="n">7</span>Sign-off checklist</h2>
+<p>Tick every line on the installed board, at the gate, with the real barrier connected. Any box left empty means the link is not ready.</p>
+<ul class="check">
+  <li>Serial Monitor shows <code>HELLO</code> on reset; <code>PING</code> → <code>PONG</code>; <code>OPEN</code> clicks the relay once and the arm rises.</li>
+  <li>The relay releases after 0.8 s every time; it never stays energised, including after ten rapid <code>OPEN</code>s.</li>
+  <li><code>barrier_check.py serial</code> ends with <em>ALL COMMANDS ACKNOWLEDGED</em>, exit code 0.</li>
+  <li><code>barrier_check.py bluetooth</code> (Linux) or <code>serial --port COMx</code> on the Bluetooth port (Windows) ends the same way, from the PC's actual position.</li>
+  <li>Pressing the manual button prints <code>EVENT BUTTON</code> on the checker over USB <strong>and</strong> over Bluetooth.</li>
+  <li>Unplugging the cable mid-run: the app's strip turns orange within 30 s; plugging it back in: green again without restarting the app.</li>
+  <li>Power-cycling the board: <code>HELLO</code> appears in the strip and the next ALLOW opens the barrier.</li>
+  <li>With the board unpowered, an ALLOW in the app still records the decision and shows the red <em>NO ACK</em>; the guard can open by hand.</li>
+</ul>
+
+<h2><span class="n">8</span>Safety rules that must not change</h2>
+<ul>
+  <li>The board pulses; it never holds the contact. The barrier's own controller keeps authority over motion and obstacle safety.</li>
+  <li>Acknowledge only what you did. Never send <code>ACK OPEN</code> if the relay was not driven.</li>
+  <li>Never answer a command with silence. An unknown or impossible command gets <code>ERR &lt;reason&gt;</code>.</li>
+  <li>The gate PC treats the link as a convenience, never an authority: the guard always has manual control, and no failure on this link can block or hold the barrier.</li>
+</ul>
+
+<details>
+<summary>Appendix: reference firmware (esp32_barrier.ino, v1.0)</summary>
+<pre><code>/*
+ * SIT Smart Gate — barrier controller firmware (ESP32 reference, v1.0)
+ *
+ * One command handler, two links: USB serial AND Bluetooth Classic SPP.
+ * The desktop app speaks the same protocol on either.
+ *
+ *   PC -&gt; board        board -&gt; PC
+ *   PING               PONG
+ *   OPEN               ACK OPEN            (then pulses the relay)
+ *   CLOSE              ACK CLOSE           (pulses the close relay, if fitted)
+ *   STATUS             STATUS OPEN | STATUS CLOSED | STATUS MOVING | STATUS UNKNOWN
+ *                      EVENT OPENED / EVENT CLOSED      (limit switches, if fitted)
+ *                      EVENT BUTTON                     (manual button pressed)
+ *                      EVENT FAULT &lt;text&gt;
+ *                      HELLO &lt;name&gt; &lt;version&gt;           once, on boot
+ *                      ERR UNKNOWN | ERR BUSY
+ *
+ * Lines end with &quot;\n&quot; (&quot;\r&quot; ignored). Uppercase ASCII. Reply within 3 s —
+ * the app treats silence as a dead link.
+ *
+ * Wiring (change the pins below to match the board):
+ *   RELAY_OPEN   -&gt; relay module IN, relay COM/NO across the barrier&#x27;s
+ *                   &quot;OPEN&quot; dry-contact input (same contact a push button uses).
+ *   RELAY_CLOSE  -&gt; optional second relay on the &quot;CLOSE&quot; input.
+ *   SW_OPEN / SW_CLOSED -&gt; optional limit switches to GND (INPUT_PULLUP).
+ *   BTN_MANUAL   -&gt; optional guard push button to GND (INPUT_PULLUP).
+ *   USB          -&gt; gate PC (also powers the board).
+ *
+ * Safety: the relay is only ever PULSED (PULSE_MS). The firmware never holds
+ * it; the barrier&#x27;s own controller handles motion, obstacle detection and
+ * auto-close. OPEN during a pulse restarts the pulse and is acknowledged.
+ */
+
+#include &quot;BluetoothSerial.h&quot;
+
+static const char* DEVICE_NAME = &quot;SIT-BARRIER-1&quot;;   // one per gate: -1, -2 ...
+static const char* FW_VERSION  = &quot;1.0&quot;;
+
+static const int RELAY_OPEN   = 23;
+static const int RELAY_CLOSE  = -1;    // -1 = not fitted
+static const int SW_OPEN      = -1;    // -1 = not fitted
+static const int SW_CLOSED    = -1;
+static const int BTN_MANUAL   = -1;
+static const bool RELAY_ACTIVE_HIGH = true;
+static const unsigned long PULSE_MS = 800;
+static const unsigned long DEBOUNCE_MS = 50;
+
+BluetoothSerial BT;
+String bufUsb, bufBt;
+unsigned long openPulseUntil = 0, closePulseUntil = 0;
+int lastSwOpen = -1, lastSwClosed = -1, lastBtn = -1;
+unsigned long lastEdge = 0;
+
+void relay(int pin, bool on) {
+  if (pin &lt; 0) return;
+  digitalWrite(pin, (on == RELAY_ACTIVE_HIGH) ? HIGH : LOW);
+}
+
+void both(const String&amp; line) {          // every event goes to BOTH links
+  Serial.println(line);
+  if (BT.hasClient()) BT.println(line);
+}
+
+String statusText() {
+  if (SW_OPEN &lt; 0 &amp;&amp; SW_CLOSED &lt; 0) return openPulseUntil ? &quot;STATUS MOVING&quot; : &quot;STATUS UNKNOWN&quot;;
+  bool isOpen   = SW_OPEN   &gt;= 0 &amp;&amp; digitalRead(SW_OPEN)   == LOW;
+  bool isClosed = SW_CLOSED &gt;= 0 &amp;&amp; digitalRead(SW_CLOSED) == LOW;
+  if (isOpen &amp;&amp; !isClosed) return &quot;STATUS OPEN&quot;;
+  if (isClosed &amp;&amp; !isOpen) return &quot;STATUS CLOSED&quot;;
+  return &quot;STATUS MOVING&quot;;
+}
+
+void handle(Stream&amp; io, String cmd) {
+  cmd.trim(); cmd.toUpperCase();
+  if (cmd.length() == 0) return;
+  if (cmd == &quot;PING&quot;) {
+    io.println(&quot;PONG&quot;);
+  } else if (cmd == &quot;OPEN&quot;) {
+    relay(RELAY_OPEN, true);
+    openPulseUntil = millis() + PULSE_MS;
+    io.println(&quot;ACK OPEN&quot;);
+  } else if (cmd == &quot;CLOSE&quot;) {
+    if (RELAY_CLOSE &lt; 0) { io.println(&quot;ERR UNKNOWN&quot;); return; }
+    relay(RELAY_CLOSE, true);
+    closePulseUntil = millis() + PULSE_MS;
+    io.println(&quot;ACK CLOSE&quot;);
+  } else if (cmd == &quot;STATUS&quot;) {
+    io.println(statusText());
+  } else {
+    io.println(&quot;ERR UNKNOWN&quot;);
+  }
+}
+
+void pump(Stream&amp; io, String&amp; buf) {
+  while (io.available()) {
+    char c = (char)io.read();
+    if (c == &#x27;\n&#x27;) { handle(io, buf); buf = &quot;&quot;; }
+    else if (c != &#x27;\r&#x27; &amp;&amp; buf.length() &lt; 64) buf += c;
+  }
+}
+
+void pollInputs() {
+  unsigned long now = millis();
+  if (now - lastEdge &lt; DEBOUNCE_MS) return;
+  if (SW_OPEN &gt;= 0) {
+    int v = digitalRead(SW_OPEN);
+    if (v != lastSwOpen) { lastSwOpen = v; lastEdge = now; if (v == LOW) both(&quot;EVENT OPENED&quot;); }
+  }
+  if (SW_CLOSED &gt;= 0) {
+    int v = digitalRead(SW_CLOSED);
+    if (v != lastSwClosed) { lastSwClosed = v; lastEdge = now; if (v == LOW) both(&quot;EVENT CLOSED&quot;); }
+  }
+  if (BTN_MANUAL &gt;= 0) {
+    int v = digitalRead(BTN_MANUAL);
+    if (v != lastBtn) { lastBtn = v; lastEdge = now; if (v == LOW) both(&quot;EVENT BUTTON&quot;); }
+  }
+}
+
+void setup() {
+  pinMode(RELAY_OPEN, OUTPUT); relay(RELAY_OPEN, false);
+  if (RELAY_CLOSE &gt;= 0) { pinMode(RELAY_CLOSE, OUTPUT); relay(RELAY_CLOSE, false); }
+  if (SW_OPEN   &gt;= 0) pinMode(SW_OPEN,   INPUT_PULLUP);
+  if (SW_CLOSED &gt;= 0) pinMode(SW_CLOSED, INPUT_PULLUP);
+  if (BTN_MANUAL &gt;= 0) pinMode(BTN_MANUAL, INPUT_PULLUP);
+  Serial.begin(115200);
+  BT.begin(DEVICE_NAME);              // Bluetooth Classic SPP, channel 1
+  delay(200);
+  both(String(&quot;HELLO &quot;) + DEVICE_NAME + &quot; &quot; + FW_VERSION);
+}
+
+void loop() {
+  pump(Serial, bufUsb);
+  pump(BT, bufBt);
+  unsigned long now = millis();
+  if (openPulseUntil  &amp;&amp; now &gt;= openPulseUntil)  { relay(RELAY_OPEN,  false); openPulseUntil  = 0; }
+  if (closePulseUntil &amp;&amp; now &gt;= closePulseUntil) { relay(RELAY_CLOSE, false); closePulseUntil = 0; }
+  pollInputs();
+}
+</code></pre>
+</details>
+
+<footer>Source of truth: the Smart Gate repository, branch <code>plate-only</code>: <code>smart_gate/services/barrier_link.py</code> (PC side), <code>firmware/esp32_barrier/esp32_barrier.ino</code> (board side), <code>scripts/barrier_check.py</code> (acceptance). Questions about the protocol go to the desktop team; changes to the command words need both sides updated together.</footer>
+</main>
+</body>
+</html>
