@@ -20,7 +20,13 @@ from smart_gate.repositories.manual_reason_repo import ManualReasonRepository
 from smart_gate.repositories.presence_repo import PresenceRepository
 from smart_gate.models.domain import VehicleRecord
 from smart_gate.services.alarm_service import AlarmService
+from smart_gate.services.barrier_link import (
+    BarrierLink,
+    CMD_OPEN,
+    transport_factory_from_settings,
+)
 from smart_gate.services.barrier_controller import (
+    LinkedBarrierController,
     VisualBarrierController,
     safe_signal_open,
 )
@@ -363,6 +369,28 @@ def _error_detail(exc: requests.HTTPError) -> str:
     return str(exc)
 
 
+class _BarrierSignals(QtCore.QObject):
+    """Carries the barrier link's thread callbacks onto the GUI thread.
+
+    The link calls these from its own thread; emitting a signal from there
+    queues the slot on the GUI thread, which is the only place the status
+    strip may be touched.
+    """
+
+    link_changed = QtCore.Signal(bool, str)
+    replied = QtCore.Signal(str, str, bool)
+    event = QtCore.Signal(str)
+
+    def on_link(self, connected: bool, message: str) -> None:
+        self.link_changed.emit(connected, message)
+
+    def on_reply(self, command: str, reply, ok: bool) -> None:
+        self.replied.emit(command, reply or "", ok)
+
+    def on_event(self, line: str) -> None:
+        self.event.emit(line)
+
+
 class AppWindow(QtWidgets.QMainWindow):
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -419,9 +447,14 @@ class AppWindow(QtWidgets.QMainWindow):
             read_zone=parse_read_zone(config.alpr_roi),
         )
 
-        # Visual only for now; a later phase swaps in the serial transport
-        # behind the same signal_open() call. See barrier_controller.
+        # On-screen indicator always; plus the real link when one is
+        # configured. Built in _build_barrier() once the main view exists.
+        self.barrier_link: BarrierLink | None = None
         self.barrier = VisualBarrierController()
+        self._barrier_events = _BarrierSignals(self)
+        self._barrier_events.link_changed.connect(self._on_barrier_link)
+        self._barrier_events.replied.connect(self._on_barrier_reply)
+        self._barrier_events.event.connect(self._on_barrier_event)
 
         self.sync_worker = self._create_sync_worker()
 
@@ -462,7 +495,7 @@ class AppWindow(QtWidgets.QMainWindow):
         # The controller flashes the indicator through the view; wired here
         # rather than in the view so the decision path stays testable
         # without Qt.
-        self.barrier._on_signal = self.main_view.flash_barrier_signal
+        self._build_barrier()
         self.settings_page = SettingsPage()
 
         self.stack.addWidget(self.login_view)
@@ -955,6 +988,70 @@ class AppWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # Plate status
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Barrier controller link
+    # ------------------------------------------------------------------
+    def _build_barrier(self) -> None:
+        """(Re)create the barrier controller from the current config.
+
+        The indicator flashes on every ALLOW regardless; the link, when
+        configured, additionally sends OPEN and reports what came back. A bad
+        address cannot stop the app: it falls back to the indicator alone and
+        says so in the strip.
+        """
+        self._stop_barrier_link()
+        flash = self.main_view.flash_barrier_signal
+        try:
+            factory = transport_factory_from_settings(
+                self.config.barrier_transport,
+                self.config.barrier_serial_port,
+                self.config.barrier_baud,
+                self.config.barrier_bt_mac,
+                self.config.barrier_bt_channel,
+            )
+        except ValueError as exc:
+            logger.warning("Barrier link not started: %s", exc)
+            factory = None
+            self.main_view.set_barrier_status(f"misconfigured — {exc}", "warn")
+        if factory is None:
+            self.barrier = VisualBarrierController(flash)
+            if self.config.barrier_transport == "none":
+                self.main_view.set_barrier_status("not configured")
+            return
+        self.barrier_link = BarrierLink(factory, listener=self._barrier_events)
+        self.barrier = LinkedBarrierController(self.barrier_link, flash)
+        self.main_view.set_barrier_status("connecting…", "warn")
+        self.barrier_link.start()
+
+    def _stop_barrier_link(self) -> None:
+        link, self.barrier_link = self.barrier_link, None
+        if link is not None:
+            link.stop()
+
+    def _on_barrier_link(self, connected: bool, message: str) -> None:
+        if connected:
+            self.main_view.set_barrier_status(message, "ok")
+        else:
+            self.main_view.set_barrier_status(f"disconnected — {message}", "warn")
+
+    def _on_barrier_reply(self, command: str, reply: str, ok: bool) -> None:
+        if ok:
+            self.main_view.set_barrier_status(f"{command} acknowledged", "ok")
+            return
+        if command == CMD_OPEN:
+            # The one failure the guard must act on: the car was allowed, the
+            # gate decided, and the arm did not get the message.
+            self.main_view.set_barrier_status(
+                f"NO ACK for OPEN ({reply or 'no reply'}) — open manually", "alarm"
+            )
+        else:
+            self.main_view.set_barrier_status(f"{command} failed ({reply or 'no reply'})", "warn")
+
+    def _on_barrier_event(self, line: str) -> None:
+        # Unsolicited: limit switches, manual button, faults, boot banner.
+        level = "alarm" if "FAULT" in line.upper() else "normal"
+        self.main_view.set_barrier_status(line, level)
 
     def _assess_vehicle(self, plate: str, vehicle: VehicleRecord | None) -> PlateAssessment:
         """Resolve a plate + its cached record into a permit assessment.
@@ -1454,6 +1551,7 @@ class AppWindow(QtWidgets.QMainWindow):
         )
         self.main_view.set_gate_lane(config.gate_id, config.lane_id)
         self._restart_camera_service()
+        self._build_barrier()
         self.sync_worker.update_config(config)
         self.sync_worker.set_interval(config.sync_interval_seconds)
         # A changed countdown length only takes effect on the next vehicle.
@@ -1594,6 +1692,7 @@ class AppWindow(QtWidgets.QMainWindow):
         self._stop_countdown()
         self.alarm_service.stop()
         self.camera_service.stop()
+        self._stop_barrier_link()
         self.sync_worker.stop()
         if not self.sync_worker.wait(4000):
             logger.warning("Sync worker did not stop in time on exit")

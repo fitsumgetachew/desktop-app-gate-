@@ -242,11 +242,18 @@ class MainGateView(QtWidgets.QWidget):
         self.next_sync_label = QtWidgets.QLabel("Next sync in: -")
         self.camera_status_label = QtWidgets.QLabel("Camera: Disconnected")
         self.camera_status_label.setObjectName("CameraStatus")
+        # Link to the barrier controller board (USB / Bluetooth). Sits next to
+        # the camera because both answer the same question: is the hardware
+        # this screen depends on actually there?
+        self.barrier_status_label = QtWidgets.QLabel("Barrier: not configured")
+        self.barrier_status_label.setObjectName("BarrierStatus")
 
         layout.addWidget(self.sync_status_label)
         layout.addWidget(self.last_sync_label)
         layout.addWidget(self.next_sync_label)
         layout.addStretch(1)
+        layout.addWidget(self.barrier_status_label)
+        layout.addSpacing(16)
         layout.addWidget(self.camera_status_label)
 
         return strip
@@ -576,6 +583,23 @@ class MainGateView(QtWidgets.QWidget):
     def set_camera_status(self, connected: bool, message: str) -> None:
         status = "Connected" if connected else "Disconnected"
         self.camera_status_label.setText(f"Camera: {status} - {message}")
+
+    def set_barrier_status(self, text: str, level: str = "normal") -> None:
+        """Barrier link state. ``level``: normal, ok, warn or alarm.
+
+        ``alarm`` is reserved for an OPEN that was not acknowledged — the one
+        case where the guard must act (open by hand) rather than just know.
+        """
+        self.barrier_status_label.setText(f"Barrier: {text}")
+        if level == "alarm":
+            style = f"color: {WHITE}; background-color: {DANGER}; font-weight: 800; padding: 2px 8px; border-radius: 3px;"
+        elif level == "warn":
+            style = f"color: {ORANGE}; font-weight: 700;"
+        elif level == "ok":
+            style = f"color: {SUCCESS}; font-weight: 600;"
+        else:
+            style = ""
+        self.barrier_status_label.setStyleSheet(style)
 
     def set_online_status(self, online: bool) -> None:
         if online:

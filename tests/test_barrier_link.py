@@ -1,0 +1,381 @@
+"""The two-way barrier link, driven through a fake transport.
+
+No serial port, no Bluetooth: the transport is an in-memory controller that
+speaks the protocol back, so what is under test is the protocol logic — ack
+matching, timeouts, unsolicited events, reconnection — on the real thread.
+"""
+
+import queue
+import threading
+import time
+
+import pytest
+
+from smart_gate.services.barrier_link import (
+    BarrierLink,
+    BluetoothTransport,
+    SerialTransport,
+    TransportError,
+    is_reply_to,
+    reply_is_ok,
+    transport_factory_from_settings,
+)
+from smart_gate.services.barrier_controller import (
+    BarrierController,
+    LinkedBarrierController,
+    safe_signal_open,
+)
+
+
+class FakeController:
+    """An in-memory barrier board. ``script`` maps a command to its reply (or
+    None to stay silent); ``events`` are lines it sends on its own."""
+
+    def __init__(self, script=None, fail_open=False):
+        self.script = {"PING": "PONG", "OPEN": "ACK OPEN", "CLOSE": "ACK CLOSE",
+                       "STATUS": "STATUS CLOSED", **(script or {})}
+        self.fail_open = fail_open
+        self.sent: list[str] = []
+        self.inbox: "queue.Queue[str]" = queue.Queue()
+        self.opened = 0
+        self.closed = 0
+        self.before_reply = []   # lines to emit BEFORE answering the next command
+
+    def open(self):
+        if self.fail_open:
+            raise TransportError("no such port")
+        self.opened += 1
+
+    def close(self):
+        self.closed += 1
+
+    def describe(self):
+        return "fake"
+
+    def write_line(self, line):
+        self.sent.append(line)
+        for extra in self.before_reply:
+            self.inbox.put(extra)
+        self.before_reply = []
+        reply = self.script.get(line)
+        if reply is not None:
+            self.inbox.put(reply)
+
+    def read_line(self):
+        try:
+            return self.inbox.get(timeout=0.02)
+        except queue.Empty:
+            return None
+
+    def emit(self, line):
+        """Something happened at the barrier."""
+        self.inbox.put(line)
+
+
+class Recorder:
+    def __init__(self):
+        self.links, self.replies, self.events = [], [], []
+        self.connected = threading.Event()
+        self.disconnected = threading.Event()
+
+    def on_link(self, connected, message):
+        self.links.append((connected, message))
+        (self.connected if connected else self.disconnected).set()
+
+    def on_reply(self, command, reply, ok):
+        self.replies.append((command, reply, ok))
+
+    def on_event(self, line):
+        self.events.append(line)
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def linked():
+    board = FakeController()
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.5, ping_interval=60)
+    link.start()
+    assert rec.connected.wait(3), "link never came up"
+    yield board, rec, link
+    link.stop()
+
+
+# ── Reply matching (pure) ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("command,line,expected", [
+    ("PING", "PONG", True),
+    ("OPEN", "ACK OPEN", True),
+    ("OPEN", "ack open", True),
+    ("OPEN", "ACK CLOSE", False),
+    ("CLOSE", "ACK CLOSE", True),
+    ("STATUS", "STATUS OPEN", True),
+    ("STATUS", "STATUS CLOSED", True),
+    ("OPEN", "EVENT OPENED", False),
+    ("OPEN", "ERR BUSY", True),
+])
+def test_reply_matching(command, line, expected):
+    assert is_reply_to(command, line) is expected
+
+
+def test_an_err_reply_is_a_reply_but_not_a_success():
+    assert is_reply_to("OPEN", "ERR FAULT")
+    assert not reply_is_ok("OPEN", "ERR FAULT")
+    assert reply_is_ok("OPEN", "ACK OPEN")
+
+
+# ── Connecting ────────────────────────────────────────────────────────
+
+
+def test_connecting_proves_the_link_with_a_ping(linked):
+    board, rec, link = linked
+    assert board.sent[0] == "PING"
+    assert link.connected
+
+
+def test_a_port_that_opens_but_never_answers_is_not_connected():
+    board = FakeController(script={"PING": None})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.2, ping_interval=60)
+    link.start()
+    try:
+        assert rec.disconnected.wait(3)
+        assert not link.connected
+        assert "PONG" in rec.links[0][1]
+    finally:
+        link.stop()
+
+
+def test_a_port_that_cannot_open_keeps_retrying_without_crashing():
+    board = FakeController(fail_open=True)
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.2, ping_interval=60)
+    link.start()
+    try:
+        assert rec.disconnected.wait(3)
+        assert wait_for(lambda: len(rec.links) >= 2, timeout=4)   # retried
+        assert link.is_alive()
+    finally:
+        link.stop()
+
+
+# ── Commands and acknowledgements ─────────────────────────────────────
+
+
+def test_open_is_sent_and_acknowledged(linked):
+    board, rec, link = linked
+    link.signal_open()
+
+    assert wait_for(lambda: ("OPEN", "ACK OPEN", True) in rec.replies)
+    assert board.sent[-1] == "OPEN"
+
+
+def test_signal_open_returns_immediately_even_with_a_silent_board():
+    board = FakeController(script={"OPEN": None})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=1.0, ping_interval=60)
+    link.start()
+    try:
+        assert rec.connected.wait(3)
+        started = time.monotonic()
+        link.signal_open()
+        assert time.monotonic() - started < 0.1
+    finally:
+        link.stop()
+
+
+def test_an_unacknowledged_open_is_reported_as_failed_and_the_link_reconnects():
+    board = FakeController(script={"OPEN": None})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.3, ping_interval=60)
+    link.start()
+    try:
+        assert rec.connected.wait(3)
+        link.signal_open()
+        assert wait_for(lambda: ("OPEN", None, False) in rec.replies)
+        assert rec.disconnected.wait(2)                 # torn down…
+        assert wait_for(lambda: board.opened >= 2, 4)   # …and re-opened
+    finally:
+        link.stop()
+
+
+def test_an_err_reply_fails_the_command_but_keeps_the_link(linked):
+    board, rec, link = linked
+    board.script["OPEN"] = "ERR FAULT"
+
+    link.signal_open()
+
+    assert wait_for(lambda: ("OPEN", "ERR FAULT", False) in rec.replies)
+    time.sleep(0.3)
+    assert link.connected
+    assert not rec.disconnected.is_set()
+
+
+def test_a_status_query_accepts_any_status_line(linked):
+    board, rec, link = linked
+    board.script["STATUS"] = "STATUS MOVING"
+
+    link.send("STATUS")
+
+    assert wait_for(lambda: ("STATUS", "STATUS MOVING", True) in rec.replies)
+
+
+def test_unknown_commands_are_refused_locally(linked):
+    board, rec, link = linked
+    link.send("REBOOT")
+    time.sleep(0.2)
+    assert "REBOOT" not in board.sent
+
+
+# ── Two-way: the controller talks first ───────────────────────────────
+
+
+def test_an_event_sent_by_the_board_reaches_the_listener(linked):
+    board, rec, link = linked
+
+    board.emit("EVENT BUTTON")
+
+    assert wait_for(lambda: "EVENT BUTTON" in rec.events)
+
+
+def test_an_event_arriving_before_the_ack_is_not_mistaken_for_it(linked):
+    board, rec, link = linked
+    board.before_reply = ["EVENT OPENED"]
+
+    link.signal_open()
+
+    assert wait_for(lambda: ("OPEN", "ACK OPEN", True) in rec.replies)
+    assert "EVENT OPENED" in rec.events
+
+
+def test_the_boot_banner_is_an_event_not_an_error(linked):
+    board, rec, link = linked
+    board.emit("HELLO SIT-BARRIER-1 1.0")
+    assert wait_for(lambda: "HELLO SIT-BARRIER-1 1.0" in rec.events)
+    assert link.connected
+
+
+# ── Keepalive ─────────────────────────────────────────────────────────
+
+
+def test_an_idle_link_pings_to_prove_it_is_alive():
+    board = FakeController()
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.5, ping_interval=0.3)
+    link.start()
+    try:
+        assert rec.connected.wait(3)
+        assert wait_for(lambda: board.sent.count("PING") >= 3, timeout=3)
+        assert link.connected
+    finally:
+        link.stop()
+
+
+def test_a_board_that_stops_answering_pings_is_reported_down():
+    board = FakeController()
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.2, ping_interval=0.2)
+    link.start()
+    try:
+        assert rec.connected.wait(3)
+        board.script["PING"] = None            # board hangs
+        assert rec.disconnected.wait(3)
+    finally:
+        link.stop()
+
+
+# ── Commands queued while down are dropped, not replayed ──────────────
+
+
+def test_an_open_queued_while_disconnected_is_not_fired_minutes_later():
+    """The car is gone by then. Report it failed instead."""
+    board = FakeController(fail_open=True)
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.2, ping_interval=60)
+    link.start()
+    try:
+        assert rec.disconnected.wait(3)
+        link.signal_open()
+        assert wait_for(lambda: ("OPEN", None, False) in rec.replies, timeout=4)
+        board.fail_open = False
+        assert rec.connected.wait(5)
+        time.sleep(0.3)
+        assert "OPEN" not in board.sent
+    finally:
+        link.stop()
+
+
+# ── Stopping ──────────────────────────────────────────────────────────
+
+
+def test_stop_closes_the_transport_and_ends_the_thread(linked):
+    board, rec, link = linked
+    link.stop()
+    assert not link.is_alive()
+    assert board.closed >= 1
+
+
+# ── Fits behind the app's one call ────────────────────────────────────
+
+
+def test_the_link_is_a_barrier_controller(linked):
+    board, rec, link = linked
+    assert isinstance(link, BarrierController)
+    assert safe_signal_open(link) is True
+
+
+def test_the_linked_controller_flashes_and_sends(linked):
+    board, rec, link = linked
+    flashes = []
+    controller = LinkedBarrierController(link, lambda: flashes.append(1))
+
+    controller.signal_open()
+
+    assert flashes == [1]
+    assert wait_for(lambda: "OPEN" in board.sent)
+
+
+# ── Configuration → transport ─────────────────────────────────────────
+
+
+def test_no_transport_means_no_factory():
+    assert transport_factory_from_settings("none") is None
+    assert transport_factory_from_settings("") is None
+
+
+def test_serial_needs_a_port_and_builds_a_serial_transport():
+    with pytest.raises(ValueError):
+        transport_factory_from_settings("serial", serial_port="")
+    transport = transport_factory_from_settings("serial", "/dev/ttyUSB0", 9600)()
+    assert isinstance(transport, SerialTransport)
+    assert transport.describe() == "USB /dev/ttyUSB0 @ 9600"
+
+
+def test_bluetooth_needs_a_mac_and_builds_a_bluetooth_transport():
+    with pytest.raises(ValueError):
+        transport_factory_from_settings("bluetooth", bt_mac="not-a-mac")
+    transport = transport_factory_from_settings(
+        "bluetooth", bt_mac="aa-bb-cc-dd-ee-ff", bt_channel=3
+    )()
+    assert isinstance(transport, BluetoothTransport)
+    assert transport.mac == "AA:BB:CC:DD:EE:FF"
+    assert transport.channel == 3
+
+
+def test_an_unknown_transport_is_rejected():
+    with pytest.raises(ValueError):
+        transport_factory_from_settings("zigbee")
+
+
+def test_a_missing_serial_port_raises_a_transport_error_not_a_crash():
+    with pytest.raises(TransportError):
+        SerialTransport("/dev/does-not-exist-ttyUSB99").open()

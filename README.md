@@ -249,6 +249,31 @@ offline path. On success the returned vehicle is cached immediately so the next
 detection of that plate goes GREEN without waiting for a sync. A 409 (the plate
 is blacklisted) switches straight into the RED alarm state.
 
+## Barrier Controller (USB or Bluetooth)
+An ALLOW always flashes the on-screen **BARRIER OPEN SIGNAL**. With a controller
+board configured it also sends `OPEN` down a two-way link and shows what came
+back in the status strip (`Barrier: OPEN acknowledged`, or a red
+`NO ACK for OPEN — open manually`). The board can talk first too: `EVENT`
+lines (limit switches, manual button, faults) show up as they arrive.
+
+- Protocol, transports and the reconnect/ack rules: `services/barrier_link.py`
+- Reference ESP32 firmware (USB serial + Bluetooth Classic SPP, one handler):
+  `firmware/esp32_barrier/esp32_barrier.ino`
+- Settings → **Barrier Controller**, or in `.env`: `BARRIER_TRANSPORT`
+  (`none` / `serial` / `bluetooth`), `BARRIER_SERIAL_PORT`, `BARRIER_BAUD`,
+  `BARRIER_BT_MAC`, `BARRIER_BT_CHANNEL`
+- Acceptance check with the app's own link code:
+
+```bash
+.venv/bin/python scripts/barrier_check.py list
+.venv/bin/python scripts/barrier_check.py serial --port /dev/ttyUSB0
+.venv/bin/python scripts/barrier_check.py bluetooth --mac AA:BB:CC:DD:EE:FF
+.venv/bin/python scripts/barrier_check.py selftest     # no hardware needed
+```
+
+The signal is a convenience, never an authority: an unacknowledged `OPEN` is
+reported, the decision stands, and the guard keeps manual control.
+
 ## Security Notes
 - The access token is kept in memory only (`services/token_store.py`) and is
   refreshed proactively at ~80% of its 900 s TTL.

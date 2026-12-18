@@ -1,13 +1,9 @@
 """Signalling the barrier to open.
 
-Today this is visual only: an indicator on the plate sidebar. The transports —
-serial to an ESP32, and the ack-or-fail ``OPEN`` → ``ACK OPEN`` protocol — are
-being proven separately in ``~/Software-Projects/SIT/barrier-comm-test/``, and a
-later phase lifts the proven one in behind this *same* interface. That is why
-``signal_open()`` is the only method the app is allowed to call: when the real
-transport arrives, nothing outside this module changes.
-
-No hardware code here, and no ``pyserial`` dependency.
+``signal_open()`` is the only method the app is allowed to call. Behind it sits
+either the on-screen indicator alone (no hardware configured) or the indicator
+plus a real two-way link to the controller over USB serial or Bluetooth — see
+``barrier_link.py`` for the transports and the protocol.
 """
 
 from __future__ import annotations
@@ -49,6 +45,26 @@ class VisualBarrierController:
             logger.debug("Barrier open signalled with no indicator attached")
             return
         self._on_signal()
+
+
+class LinkedBarrierController:
+    """The real thing: flash the indicator AND send ``OPEN`` down the link.
+
+    The link's ``send`` only enqueues, so this returns immediately. Whether the
+    controller acknowledged arrives later through the link's listener and is
+    shown in the barrier status strip — never fed back into the decision.
+    """
+
+    def __init__(self, link, on_signal: Optional[Callable[[], None]] = None) -> None:
+        self.link = link
+        self._on_signal = on_signal
+        self.signal_count = 0
+
+    def signal_open(self) -> None:
+        self.signal_count += 1
+        if self._on_signal is not None:
+            self._on_signal()
+        self.link.signal_open()
 
 
 class NullBarrierController:

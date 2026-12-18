@@ -217,3 +217,42 @@ def test_the_cameras_line_never_wraps(monkeypatch, tmp_path: Path):
     ]
     assert len(camera_lines) == 1
     assert load_config().cameras[3].name == "Camera 3"
+
+
+# ── Barrier controller link ──────────────────────────────────────────
+
+
+def test_the_barrier_defaults_to_the_indicator_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_CONFIG_PATH", str(tmp_path / "app.env"))
+    config = load_config()
+    assert config.barrier_transport == "none"
+    assert config.barrier_baud == 115200
+    assert config.barrier_bt_channel == 1
+
+
+def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path):
+    path = tmp_path / "app.env"
+    path.write_text(
+        "BARRIER_TRANSPORT=bluetooth\nBARRIER_BT_MAC=aa:bb:cc:dd:ee:ff\n"
+        "BARRIER_BT_CHANNEL=2\nBARRIER_SERIAL_PORT=COM7\nBARRIER_BAUD=57600\n"
+    )
+    monkeypatch.setenv("APP_CONFIG_PATH", str(path))
+    config = load_config()
+    assert config.barrier_transport == "bluetooth"
+    assert config.barrier_bt_mac == "AA:BB:CC:DD:EE:FF"
+    assert config.barrier_bt_channel == 2
+    assert config.barrier_serial_port == "COM7"
+    assert config.barrier_baud == 57600
+
+    save_config(config)
+    text = path.read_text()
+    assert "BARRIER_TRANSPORT=bluetooth" in text
+    assert "BARRIER_BT_MAC=AA:BB:CC:DD:EE:FF" in text
+    assert "BARRIER_SERIAL_PORT=COM7" in text
+
+
+def test_an_unknown_barrier_transport_falls_back_to_none(monkeypatch, tmp_path):
+    path = tmp_path / "app.env"
+    path.write_text("BARRIER_TRANSPORT=zigbee\n")
+    monkeypatch.setenv("APP_CONFIG_PATH", str(path))
+    assert load_config().barrier_transport == "none"

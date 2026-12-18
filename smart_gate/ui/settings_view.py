@@ -3,6 +3,7 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from smart_gate.services.camera_discovery import DiscoveryWorker
+from smart_gate.services.barrier_link import transport_factory_from_settings
 from smart_gate.ui.theme import (
     BORDER,
     DAINTREE,
@@ -368,6 +369,50 @@ class SettingsPage(QtWidgets.QWidget):
         auto_form.addRow("Auto-allow after", self.auto_allow_seconds)
         card_layout.addWidget(auto_group)
 
+        # ── Barrier group ────────────────────────────────────────
+        barrier_group = QtWidgets.QGroupBox("Barrier Controller")
+        bar_form = QtWidgets.QFormLayout(barrier_group)
+        bar_form.setSpacing(10)
+        bar_form.setLabelAlignment(QtCore.Qt.AlignRight)
+
+        self.barrier_transport = QtWidgets.QComboBox()
+        self.barrier_transport.setMinimumHeight(34)
+        for value, label in (
+            ("none", "None — on-screen indicator only"),
+            ("serial", "USB cable (serial port)"),
+            ("bluetooth", "Bluetooth (Classic SPP)"),
+        ):
+            self.barrier_transport.addItem(label, value)
+        self.barrier_transport.setToolTip(
+            "How this PC talks to the barrier controller board.\n"
+            "USB: the board's serial port (/dev/ttyUSB0, COM5). Also use this\n"
+            "for a Bluetooth COM port the OS created after pairing.\n"
+            "Bluetooth: connect straight to the board's address (pair it first)."
+        )
+        self.barrier_serial_port = QtWidgets.QLineEdit()
+        self.barrier_serial_port.setMinimumHeight(34)
+        self.barrier_serial_port.setPlaceholderText("/dev/ttyUSB0 or COM5")
+        self.barrier_baud = QtWidgets.QComboBox()
+        self.barrier_baud.setMinimumHeight(34)
+        self.barrier_baud.setEditable(True)
+        for baud in ("9600", "57600", "115200"):
+            self.barrier_baud.addItem(baud)
+        self.barrier_bt_mac = QtWidgets.QLineEdit()
+        self.barrier_bt_mac.setMinimumHeight(34)
+        self.barrier_bt_mac.setPlaceholderText("AA:BB:CC:DD:EE:FF")
+        self.barrier_bt_channel = QtWidgets.QSpinBox()
+        self.barrier_bt_channel.setRange(1, 30)
+        self.barrier_bt_channel.setMinimumHeight(34)
+
+        bar_form.addRow("Connection", self.barrier_transport)
+        bar_form.addRow("Serial port", self.barrier_serial_port)
+        bar_form.addRow("Baud rate", self.barrier_baud)
+        bar_form.addRow("Bluetooth MAC", self.barrier_bt_mac)
+        bar_form.addRow("RFCOMM channel", self.barrier_bt_channel)
+        self.barrier_transport.currentIndexChanged.connect(self._refresh_barrier_fields)
+        self._refresh_barrier_fields()
+        card_layout.addWidget(barrier_group)
+
         # ── Action buttons ───────────────────────────────────────
         btn_layout = QtWidgets.QHBoxLayout()
         btn_layout.setSpacing(12)
@@ -439,6 +484,16 @@ class SettingsPage(QtWidgets.QWidget):
     # ==============================================================
     #  Public API (unchanged)
     # ==============================================================
+    def _refresh_barrier_fields(self, *_args) -> None:
+        """Only the address fields for the chosen transport are editable."""
+        transport = self.barrier_transport.currentData()
+        serial_on = transport == "serial"
+        bt_on = transport == "bluetooth"
+        self.barrier_serial_port.setEnabled(serial_on)
+        self.barrier_baud.setEnabled(serial_on)
+        self.barrier_bt_mac.setEnabled(bt_on)
+        self.barrier_bt_channel.setEnabled(bt_on)
+
     def _refresh_environment_hint(self, text: str = "") -> None:
         label = environment_label(text or self.api_base_url.text())
         self.environment_hint.setText(
@@ -466,6 +521,13 @@ class SettingsPage(QtWidgets.QWidget):
         self.evidence_dir.setText(config.evidence_dir)
         self.sync_interval.setValue(config.sync_interval_seconds)
         self.auto_allow_seconds.setValue(config.auto_allow_seconds)
+        index = self.barrier_transport.findData(config.barrier_transport)
+        self.barrier_transport.setCurrentIndex(max(0, index))
+        self.barrier_serial_port.setText(config.barrier_serial_port)
+        self.barrier_baud.setCurrentText(str(config.barrier_baud))
+        self.barrier_bt_mac.setText(config.barrier_bt_mac)
+        self.barrier_bt_channel.setValue(max(1, config.barrier_bt_channel))
+        self._refresh_barrier_fields()
 
     def _save(self) -> None:
         if not self._config:
@@ -488,6 +550,25 @@ class SettingsPage(QtWidgets.QWidget):
         config.evidence_dir = self.evidence_dir.text().strip()
         config.sync_interval_seconds = int(self.sync_interval.value())
         config.auto_allow_seconds = int(self.auto_allow_seconds.value())
+        config.barrier_transport = str(self.barrier_transport.currentData() or "none")
+        config.barrier_serial_port = self.barrier_serial_port.text().strip()
+        try:
+            config.barrier_baud = int(self.barrier_baud.currentText().strip() or 115200)
+        except ValueError:
+            config.barrier_baud = 115200
+        config.barrier_bt_mac = self.barrier_bt_mac.text().strip().upper()
+        config.barrier_bt_channel = int(self.barrier_bt_channel.value())
+        try:
+            transport_factory_from_settings(
+                config.barrier_transport,
+                config.barrier_serial_port,
+                config.barrier_baud,
+                config.barrier_bt_mac,
+                config.barrier_bt_channel,
+            )
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "Barrier controller", str(exc))
+            return
 
         save_config(config)
         self.settings_saved.emit(config)

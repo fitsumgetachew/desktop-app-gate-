@@ -97,6 +97,14 @@ class AppConfig:
     # Plate read zone: "x,y,w,h" as fractions of the frame, empty = full frame.
     # A software zoom for a camera that watches a whole yard — see utils/roi.py.
     alpr_roi: str
+    # Barrier controller link. "none" = on-screen indicator only; "serial" =
+    # USB cable (or an OS Bluetooth COM port); "bluetooth" = Bluetooth Classic
+    # SPP straight to the controller's address. See services/barrier_link.py.
+    barrier_transport: str
+    barrier_serial_port: str
+    barrier_baud: int
+    barrier_bt_mac: str
+    barrier_bt_channel: int
     # Every camera this station knows about, each tagged with what it is
     # for. The scalar camera_* fields above stay in sync with whichever
     # source holds the plate role, so camera_service keeps reading exactly
@@ -114,6 +122,20 @@ class AppConfig:
     @property
     def environment_label(self) -> str:
         return environment_label(self.api_base_url)
+
+
+BARRIER_TRANSPORTS = ("none", "serial", "bluetooth")
+
+
+def _parse_barrier_transport(value: str) -> str:
+    value = (value or "none").strip().lower()
+    if value not in BARRIER_TRANSPORTS:
+        logger.warning(
+            "BARRIER_TRANSPORT=%r is not one of %s — using 'none'",
+            value, "/".join(BARRIER_TRANSPORTS),
+        )
+        return "none"
+    return value
 
 
 def _parse_env_file(path: Path) -> Dict[str, str]:
@@ -245,6 +267,13 @@ def load_config() -> AppConfig:
             0, _parse_int("AUTO_ALLOW_SECONDS", get("AUTO_ALLOW_SECONDS", "5"), 5)
         ),
         alpr_roi=str(get("ALPR_ROI", "") or "").strip(),
+        barrier_transport=_parse_barrier_transport(get("BARRIER_TRANSPORT", "none")),
+        barrier_serial_port=str(get("BARRIER_SERIAL_PORT", "") or "").strip(),
+        barrier_baud=_parse_int("BARRIER_BAUD", get("BARRIER_BAUD", "115200"), 115200),
+        barrier_bt_mac=str(get("BARRIER_BT_MAC", "") or "").strip().upper(),
+        barrier_bt_channel=_parse_int(
+            "BARRIER_BT_CHANNEL", get("BARRIER_BT_CHANNEL", "1"), 1
+        ),
         cameras=cameras,
         endpoints=endpoints,
         config_path=config_path,
@@ -285,6 +314,11 @@ def save_config(config: AppConfig) -> None:
         f"DEVICE_NAME={config.device_name}",
         f"AUTO_ALLOW_SECONDS={config.auto_allow_seconds}",
         f"ALPR_ROI={config.alpr_roi}",
+        f"BARRIER_TRANSPORT={config.barrier_transport}",
+        f"BARRIER_SERIAL_PORT={config.barrier_serial_port}",
+        f"BARRIER_BAUD={config.barrier_baud}",
+        f"BARRIER_BT_MAC={config.barrier_bt_mac}",
+        f"BARRIER_BT_CHANNEL={config.barrier_bt_channel}",
         # Written on one line, after the scalars it supersedes, so a human
         # reading the file sees the legacy keys first and this as the detail.
         f"CAMERAS={cameras_to_json(config.cameras)}",
