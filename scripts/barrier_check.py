@@ -231,9 +231,10 @@ def run_selftest() -> int:
 def list_ports() -> int:
     from serial.tools import list_ports as lp
 
-    ports = list(lp.comports())
+    # Legacy motherboard UARTs (ttyS*, "n/a") are never the board; hide them.
+    ports = [p for p in lp.comports() if (p.description or "n/a") != "n/a" or p.vid]
     if not ports:
-        print("no serial ports found (is the USB cable plugged in? driver installed?)")
+        print("no USB serial device found (cable plugged in? data cable, not charge-only? driver installed?)")
         return 1
     for port in ports:
         print(f"  {port.device:<16} {port.description}")
