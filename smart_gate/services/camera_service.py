@@ -85,10 +85,18 @@ class CameraWorker(QtCore.QThread):
         while not self._stop_flag:
             cap = self._open_capture()
             if not cap:
+                if self._stop_flag:
+                    break
                 self.status_changed.emit(
                     False, f"Camera open failed — retrying in {reconnect_wait:.0f}s"
                 )
-                time.sleep(reconnect_wait)
+                # Interruptible: a plain sleep of up to 30 s outlived stop()'s
+                # 2 s wait, so a Settings save replaced the service while this
+                # thread was still asleep, and its next emit hit a deleted
+                # object ("SignalInstance was already deleted").
+                deadline = time.monotonic() + reconnect_wait
+                while not self._stop_flag and time.monotonic() < deadline:
+                    time.sleep(0.1)
                 reconnect_wait = min(reconnect_wait * 2, _RECONNECT_MAX_WAIT)
                 continue
             reconnect_wait = _RECONNECT_MIN_WAIT
