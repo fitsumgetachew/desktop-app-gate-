@@ -113,6 +113,9 @@ class AppConfig:
     cameras: List[CameraSource]
     endpoints: Dict[str, str]
     config_path: Path
+    # Seconds after "barrier open" before the app sends CLOSE. 0 = never:
+    # the gate's own sensor closes it. A stop-gap until that sensor exists.
+    barrier_auto_close_seconds: int = 0
 
     # Which server this station belongs to. Derived, never stored: the base
     # URL is the single source of truth, and a stored copy could drift.
@@ -284,6 +287,9 @@ def load_config() -> AppConfig:
         cameras=cameras,
         endpoints=endpoints,
         config_path=config_path,
+        barrier_auto_close_seconds=max(
+            0, _parse_int("BARRIER_AUTO_CLOSE_SECONDS", get("BARRIER_AUTO_CLOSE_SECONDS", "0"), 0)
+        ),
     )
 
 
@@ -326,6 +332,7 @@ def save_config(config: AppConfig) -> None:
         f"BARRIER_BAUD={config.barrier_baud}",
         f"BARRIER_BT_MAC={config.barrier_bt_mac}",
         f"BARRIER_BT_CHANNEL={config.barrier_bt_channel}",
+        f"BARRIER_AUTO_CLOSE_SECONDS={config.barrier_auto_close_seconds}",
         # Written on one line, after the scalars it supersedes, so a human
         # reading the file sees the legacy keys first and this as the detail.
         f"CAMERAS={cameras_to_json(config.cameras)}",

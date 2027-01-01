@@ -262,6 +262,11 @@ lines (limit switches, manual button, faults) show up as they arrive.
 - Settings → **Barrier Controller**, or in `.env`: `BARRIER_TRANSPORT`
   (`none` / `serial` / `bluetooth`), `BARRIER_SERIAL_PORT`, `BARRIER_BAUD`,
   `BARRIER_BT_MAC`, `BARRIER_BT_CHANNEL`
+- **Auto-close** (until the gate has a closing sensor): `BARRIER_AUTO_CLOSE_SECONDS`
+  / Settings → *Auto-close after*. The app sends `CLOSE` that many seconds
+  after the barrier was confirmed open (`ACK OPEN` or the board's `EVENT
+  OPENED`); another OPEN restarts the countdown, `EVENT CLOSED` cancels it.
+  0 = never (default).
 - Acceptance check with the app's own link code:
 
 ```bash

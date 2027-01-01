@@ -118,7 +118,7 @@ a{color:var(--accent)}
   <tr><th>PC sends</th><th>Board must reply</th><th>Meaning</th></tr>
   <tr><td><code>PING</code></td><td><code>PONG</code></td><td>Link alive. Sent on connect and every 20 s when idle.</td></tr>
   <tr><td><code>OPEN</code></td><td><code>ACK OPEN</code></td><td>Pulse the open contact. Reply as soon as the pulse starts, not when the arm is up.</td></tr>
-  <tr><td><code>CLOSE</code></td><td><code>ACK CLOSE</code> or <code>ERR UNKNOWN</code></td><td>Only if a close contact is fitted.</td></tr>
+  <tr><td><code>CLOSE</code></td><td><code>ACK CLOSE</code></td><td>Drive the arm down. The PC sends it when its <em>auto-close</em> timer runs out (see section 6), until the gate has its own closing sensor. <code>ERR UNKNOWN</code> only if no close drive is fitted.</td></tr>
   <tr><td><code>STATUS</code></td><td><code>STATUS OPEN</code> / <code>STATUS CLOSED</code> / <code>STATUS MOVING</code> / <code>STATUS UNKNOWN</code></td><td>From the limit switches. <code>UNKNOWN</code> if none are fitted.</td></tr>
   <tr><td>anything else</td><td><code>ERR UNKNOWN</code></td><td>Never stay silent.</td></tr>
 </table></div>
@@ -195,7 +195,14 @@ BARRIER_BAUD=115200</code></pre></div>
 BARRIER_BT_MAC=AA:BB:CC:DD:EE:FF
 BARRIER_BT_CHANNEL=1</code></pre></div>
 </div>
-<p>Save, and the status strip under the header shows <code>Barrier: Connected (USB /dev/ttyUSB0 @ 115200)</code>. From then on every ALLOW sends <code>OPEN</code>, the strip shows <code>Barrier: OPEN acknowledged</code>, and any <code>EVENT</code> from the board replaces that text as it arrives. A missed acknowledgement shows red: <code>Barrier: NO ACK for OPEN, open manually</code>.</p>
+<div class="note">
+  <strong>Auto-close, until the closing sensor is installed.</strong>
+  <em>Settings → Barrier Controller → Auto-close after</em> (or <code>BARRIER_AUTO_CLOSE_SECONDS=10</code> in <code>.env</code>).
+  The PC sends <code>CLOSE</code> that many seconds after the arm was confirmed open: after <code>ACK OPEN</code>, or after the board's own <code>EVENT OPENED</code> if it sends one, whichever comes last.
+  Another car (another <code>OPEN</code>) restarts the countdown. <code>EVENT CLOSED</code> or <code>EVENT FAULT</code> cancels it.
+  <code>0</code> switches it off, which is the setting to use once the sensor closes the arm. The board must answer <code>CLOSE</code> with <code>ACK CLOSE</code> and drive the arm down.
+</div>
+<p>Save, and the status strip under the header shows <code>Barrier: Connected (USB /dev/ttyUSB0 @ 115200)</code>. From then on every ALLOW sends <code>OPEN</code>, the strip shows <code>Barrier: OPEN acknowledged — closes in 10 s</code> (when auto-close is on), and any <code>EVENT</code> from the board replaces that text as it arrives. A missed acknowledgement shows red: <code>Barrier: NO ACK for OPEN, open manually</code>.</p>
 
 <h2><span class="n">7</span>Sign-off checklist</h2>
 <p>Tick every line on the installed board, at the gate, with the real barrier connected. Any box left empty means the link is not ready.</p>

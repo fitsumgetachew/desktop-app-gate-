@@ -29,6 +29,13 @@ Design rules, in order of importance:
    protocol knowledge lives in ``BarrierLink`` so a transport can be swapped,
    or faked in a test, without touching the protocol.
 
+Auto-close (until the gate has its own sensor): with ``auto_close_seconds``
+set, the link sends ``CLOSE`` that many seconds after the barrier was last
+confirmed open (``ACK OPEN``, or the board's own ``EVENT OPENED``). Another
+OPEN restarts the countdown; ``ACK CLOSE``, ``EVENT CLOSED`` or a FAULT cancels
+it. Unlike a queued OPEN, a pending close is *kept* across a reconnect: the
+car may be long gone, but the arm is still up.
+
 No Qt here: the app adapts the callbacks to signals in ``main.py`` and the
 check tool in ``scripts/barrier_check.py`` prints them.
 """
@@ -305,6 +312,7 @@ class BarrierLink(threading.Thread):
         settle_seconds: float = 0.0,
         max_backoff: float = _RECONNECT_MAX,
         after: Optional["BarrierLink"] = None,
+        auto_close_seconds: float = 0.0,
     ) -> None:
         super().__init__(name="BarrierLink", daemon=True)
         self._factory = transport_factory
@@ -318,6 +326,11 @@ class BarrierLink(threading.Thread):
         # same module at once get "Device or resource busy". So wait for it —
         # on this thread, never the GUI's.
         self._after = after
+        # 0 = never; the gate's own sensor (or a person) closes the arm.
+        self._auto_close = max(0.0, float(auto_close_seconds or 0))
+        # Monotonic deadline of the pending auto-close. Touched only on the
+        # link thread.
+        self._close_due: Optional[float] = None
         self._queue: "queue.Queue[str]" = queue.Queue()
         self._stop_event = threading.Event()
         self._connected = threading.Event()
@@ -334,6 +347,14 @@ class BarrierLink(threading.Thread):
     @property
     def connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def auto_close_seconds(self) -> float:
+        return self._auto_close
+
+    @property
+    def auto_close_pending(self) -> bool:
+        return self._close_due is not None
 
     def send(self, command: str) -> None:
         """Queue a command. Never blocks, never raises."""
@@ -402,6 +423,13 @@ class BarrierLink(threading.Thread):
                     raise TransportError(f"no reply to {command} within {self._ack_timeout:.0f}s")
                 last_activity = time.monotonic()
                 continue
+            if self._close_due is not None and time.monotonic() >= self._close_due:
+                self._close_due = None
+                logger.info("Barrier: %.0fs since opened, sending CLOSE", self._auto_close)
+                if not self._exchange(transport, CMD_CLOSE):
+                    raise TransportError(f"no reply to auto CLOSE within {self._ack_timeout:.0f}s")
+                last_activity = time.monotonic()
+                continue
             line = transport.read_line()
             if line is not None:
                 last_activity = time.monotonic()
@@ -427,6 +455,10 @@ class BarrierLink(threading.Thread):
             logger.debug("Barrier <- %s", line)
             if is_reply_to(command, line):
                 ok = reply_is_ok(command, line)
+                if ok and command == CMD_OPEN:
+                    self._arm_auto_close()
+                elif ok and command == CMD_CLOSE:
+                    self._close_due = None
                 if announce or not ok:
                     self._report_reply(command, line, ok)
                 return True
@@ -437,6 +469,20 @@ class BarrierLink(threading.Thread):
             return False
         self._report_reply(command, None, False)
         return False
+
+    def _arm_auto_close(self) -> None:
+        if self._auto_close > 0:
+            self._close_due = time.monotonic() + self._auto_close
+
+    def _track_event(self, line: str) -> None:
+        """Keep the auto-close countdown honest about what the arm did."""
+        words = line.upper().split()
+        if len(words) < 2 or words[0] != "EVENT":
+            return
+        if words[1] == "OPENED":
+            self._arm_auto_close()          # count from fully open
+        elif words[1] in ("CLOSED", "FAULT"):
+            self._close_due = None          # already shut, or do not move it
 
     def _drop_queued_commands(self) -> None:
         """A command queued while the link is down must not fire minutes
@@ -469,6 +515,7 @@ class BarrierLink(threading.Thread):
 
     def _report_event(self, line: str) -> None:
         logger.info("Barrier event: %s", line)
+        self._track_event(line)
         if self._listener is not None:
             try:
                 self._listener.on_event(line)

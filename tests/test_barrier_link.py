@@ -424,3 +424,114 @@ def test_a_replacement_link_waits_for_the_old_one_to_finish():
         assert opened_at["t"] is False        # old thread had finished first
     finally:
         new.stop()
+
+
+# ── Auto-close (stop-gap until the gate has a closing sensor) ─────────
+
+
+@pytest.fixture
+def auto_closing():
+    board = FakeController()
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.5,
+                       ping_interval=60, auto_close_seconds=0.4)
+    link.start()
+    assert rec.connected.wait(3), "link never came up"
+    yield board, rec, link
+    link.stop()
+
+
+def test_by_default_the_app_never_closes_the_barrier(linked):
+    board, rec, link = linked
+    assert link.auto_close_seconds == 0
+    link.signal_open()
+    assert wait_for(lambda: ("OPEN", "ACK OPEN", True) in rec.replies)
+    time.sleep(0.5)
+    assert "CLOSE" not in board.sent
+    assert not link.auto_close_pending
+
+
+def test_close_is_sent_after_the_configured_delay(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: ("OPEN", "ACK OPEN", True) in rec.replies)
+    assert link.auto_close_pending
+    assert "CLOSE" not in board.sent          # not yet: the car is passing
+    assert wait_for(lambda: ("CLOSE", "ACK CLOSE", True) in rec.replies, timeout=2)
+    assert board.sent.index("CLOSE") > board.sent.index("OPEN")
+    assert not link.auto_close_pending
+
+
+def test_a_second_car_restarts_the_countdown(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: board.sent.count("OPEN") == 1)
+    time.sleep(0.25)
+    link.signal_open()                        # next car, before the close
+    assert wait_for(lambda: board.sent.count("OPEN") == 2)
+    time.sleep(0.25)                          # 0.5 s after the first OPEN
+    assert "CLOSE" not in board.sent, "closed on the second car"
+    assert wait_for(lambda: "CLOSE" in board.sent, timeout=2)
+    assert board.sent.count("CLOSE") == 1
+
+
+def test_the_boards_own_closed_event_cancels_the_pending_close(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: link.auto_close_pending)
+    board.emit("EVENT CLOSED")                # someone pressed the button
+    assert wait_for(lambda: not link.auto_close_pending)
+    time.sleep(0.6)
+    assert "CLOSE" not in board.sent
+
+
+def test_a_fault_cancels_the_pending_close(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: link.auto_close_pending)
+    board.emit("EVENT FAULT TIMEOUT")
+    assert wait_for(lambda: not link.auto_close_pending)
+    time.sleep(0.6)
+    assert "CLOSE" not in board.sent
+
+
+def test_the_countdown_starts_over_when_the_arm_reports_fully_open(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: link.auto_close_pending)
+    acked = time.monotonic()
+    time.sleep(0.1)
+    board.emit("EVENT OPENED")                # limit switch, after travel
+    assert wait_for(lambda: "EVENT OPENED" in rec.events)
+    # Past the original deadline (0.4 s after the ACK) the arm must still be
+    # up: the countdown now runs from the fully-open event.
+    time.sleep(max(0.0, acked + 0.45 - time.monotonic()))
+    assert "CLOSE" not in board.sent
+    assert wait_for(lambda: "CLOSE" in board.sent, timeout=2)
+
+
+def test_an_opened_event_alone_also_closes_the_arm(auto_closing):
+    """A manual open at the board gets the same timer as an app open."""
+    board, rec, link = auto_closing
+    board.emit("EVENT OPENED")
+    assert wait_for(lambda: "CLOSE" in board.sent, timeout=2)
+    assert "OPEN" not in board.sent
+
+
+def test_a_pending_close_survives_a_reconnect():
+    board = FakeController(script={"PING": None})   # first PING unanswered
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.3,
+                       ping_interval=60, max_backoff=0.1, auto_close_seconds=0.6)
+    board.script["PING"] = "PONG"
+    link.start()
+    assert rec.connected.wait(3)
+    link.signal_open()
+    assert wait_for(lambda: link.auto_close_pending)
+    board.script["STATUS"] = None                   # a command that goes unanswered
+    link.send("STATUS")                             # tears the link down
+    assert rec.disconnected.wait(3)
+    board.script["STATUS"] = "STATUS OPEN"
+    # Back up: the arm is still up, so the close still happens.
+    assert wait_for(lambda: "CLOSE" in board.sent, timeout=3)
+    link.stop()

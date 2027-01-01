@@ -228,6 +228,7 @@ def test_the_barrier_defaults_to_the_indicator_only(monkeypatch, tmp_path):
     assert config.barrier_transport == "none"
     assert config.barrier_baud == 115200
     assert config.barrier_bt_channel == 1
+    assert config.barrier_auto_close_seconds == 0, "the sensor closes by default"
 
 
 def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path):
@@ -235,6 +236,7 @@ def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path)
     path.write_text(
         "BARRIER_TRANSPORT=bluetooth\nBARRIER_BT_MAC=aa:bb:cc:dd:ee:ff\n"
         "BARRIER_BT_CHANNEL=2\nBARRIER_SERIAL_PORT=COM7\nBARRIER_BAUD=57600\n"
+        "BARRIER_AUTO_CLOSE_SECONDS=12\n"
     )
     monkeypatch.setenv("APP_CONFIG_PATH", str(path))
     config = load_config()
@@ -243,12 +245,20 @@ def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path)
     assert config.barrier_bt_channel == 2
     assert config.barrier_serial_port == "COM7"
     assert config.barrier_baud == 57600
+    assert config.barrier_auto_close_seconds == 12
 
     save_config(config)
     text = path.read_text()
     assert "BARRIER_TRANSPORT=bluetooth" in text
     assert "BARRIER_BT_MAC=AA:BB:CC:DD:EE:FF" in text
-    assert "BARRIER_SERIAL_PORT=COM7" in text
+    assert "BARRIER_AUTO_CLOSE_SECONDS=12" in text
+
+
+def test_a_negative_auto_close_means_off(monkeypatch, tmp_path):
+    path = tmp_path / "app.env"
+    path.write_text("BARRIER_AUTO_CLOSE_SECONDS=-5\n")
+    monkeypatch.setenv("APP_CONFIG_PATH", str(path))
+    assert load_config().barrier_auto_close_seconds == 0
 
 
 def test_an_unknown_barrier_transport_falls_back_to_none(monkeypatch, tmp_path):

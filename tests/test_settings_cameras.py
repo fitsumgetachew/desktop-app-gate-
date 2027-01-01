@@ -306,3 +306,25 @@ def test_an_empty_camera_list_shows_no_role_warning(page, config):
     page.load_from_config(config)
 
     assert page.camera_role_warning.isHidden()
+
+
+# ── Barrier auto-close ────────────────────────────────────────────────
+
+
+def test_auto_close_is_off_and_greyed_out_without_a_barrier_link(page):
+    assert page.barrier_auto_close.value() == 0
+    assert not page.barrier_auto_close.isEnabled()
+    assert "Off" in page.barrier_auto_close.text()
+
+
+def test_auto_close_round_trips_through_the_page(page, config):
+    config.barrier_transport = "serial"
+    config.barrier_serial_port = "COM3"
+    config.barrier_auto_close_seconds = 15
+    page.load_from_config(config)
+    assert page.barrier_auto_close.isEnabled()
+    assert page.barrier_auto_close.value() == 15
+    page.barrier_auto_close.setValue(8)
+    page._save()
+    assert config.barrier_auto_close_seconds == 8
+    assert "BARRIER_AUTO_CLOSE_SECONDS=8" in config.config_path.read_text()

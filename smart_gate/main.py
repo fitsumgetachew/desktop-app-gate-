@@ -1020,7 +1020,10 @@ class AppWindow(QtWidgets.QMainWindow):
                 self.main_view.set_barrier_status("not configured")
             return
         self.barrier_link = BarrierLink(
-            factory, listener=self._barrier_events, after=previous
+            factory,
+            listener=self._barrier_events,
+            after=previous,
+            auto_close_seconds=self.config.barrier_auto_close_seconds,
         )
         self.barrier = LinkedBarrierController(self.barrier_link, flash)
         self.main_view.set_barrier_status("connecting…", "warn")
@@ -1042,7 +1045,10 @@ class AppWindow(QtWidgets.QMainWindow):
 
     def _on_barrier_reply(self, command: str, reply: str, ok: bool) -> None:
         if ok:
-            self.main_view.set_barrier_status(f"{command} acknowledged", "ok")
+            text = f"{command} acknowledged"
+            if command == CMD_OPEN and self.config.barrier_auto_close_seconds > 0:
+                text += f" — closes in {self.config.barrier_auto_close_seconds} s"
+            self.main_view.set_barrier_status(text, "ok")
             return
         if command == CMD_OPEN:
             # The one failure the guard must act on: the car was allowed, the

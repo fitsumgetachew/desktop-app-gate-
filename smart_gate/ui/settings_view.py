@@ -403,12 +403,23 @@ class SettingsPage(QtWidgets.QWidget):
         self.barrier_bt_channel = QtWidgets.QSpinBox()
         self.barrier_bt_channel.setRange(1, 30)
         self.barrier_bt_channel.setMinimumHeight(34)
+        self.barrier_auto_close = QtWidgets.QSpinBox()
+        self.barrier_auto_close.setRange(0, 600)
+        self.barrier_auto_close.setSuffix(" s")
+        self.barrier_auto_close.setSpecialValueText("Off — the gate sensor closes it")
+        self.barrier_auto_close.setMinimumHeight(34)
+        self.barrier_auto_close.setToolTip(
+            "Send CLOSE this many seconds after the barrier opened.\n"
+            "Another car (another OPEN) restarts the countdown.\n"
+            "0 = never: leave closing to the gate's own sensor."
+        )
 
         bar_form.addRow("Connection", self.barrier_transport)
         bar_form.addRow("Serial port", self.barrier_serial_port)
         bar_form.addRow("Baud rate", self.barrier_baud)
         bar_form.addRow("Bluetooth MAC", self.barrier_bt_mac)
         bar_form.addRow("RFCOMM channel", self.barrier_bt_channel)
+        bar_form.addRow("Auto-close after", self.barrier_auto_close)
         self.barrier_transport.currentIndexChanged.connect(self._refresh_barrier_fields)
         self._refresh_barrier_fields()
         card_layout.addWidget(barrier_group)
@@ -493,6 +504,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.barrier_baud.setEnabled(serial_on)
         self.barrier_bt_mac.setEnabled(bt_on)
         self.barrier_bt_channel.setEnabled(bt_on)
+        self.barrier_auto_close.setEnabled(serial_on or bt_on)
 
     def _refresh_environment_hint(self, text: str = "") -> None:
         label = environment_label(text or self.api_base_url.text())
@@ -527,6 +539,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.barrier_baud.setCurrentText(str(config.barrier_baud))
         self.barrier_bt_mac.setText(config.barrier_bt_mac)
         self.barrier_bt_channel.setValue(max(1, config.barrier_bt_channel))
+        self.barrier_auto_close.setValue(max(0, config.barrier_auto_close_seconds))
         self._refresh_barrier_fields()
 
     def _save(self) -> None:
@@ -558,6 +571,7 @@ class SettingsPage(QtWidgets.QWidget):
             config.barrier_baud = 115200
         config.barrier_bt_mac = self.barrier_bt_mac.text().strip().upper()
         config.barrier_bt_channel = int(self.barrier_bt_channel.value())
+        config.barrier_auto_close_seconds = int(self.barrier_auto_close.value())
         try:
             transport_factory_from_settings(
                 config.barrier_transport,
