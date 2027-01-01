@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barrier firmware v3.0 to v3.1: what to change</title>
+<meta name="claude:search" content="Change notes for the SIT Smart Gate Arduino UNO stepper barrier firmware, v3.0 to v3.1: SET STEPDELAY runtime setting, EVENT OPENED / EVENT CLOSED at the limit switches, both() helper. Where to add each block and how to test it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* Spec sheet: one column, numbered steps, mono for everything the wire carries. */
+  --paper:#f7f8f6; --ink:#1b2a2a; --muted:#5c6b6a; --rule:#d5dcd9;
+  --accent:#0b5b5a; --accent-soft:#e3efee; --warn:#9a3b00; --warn-soft:#fdeee3;
+  --code-bg:#eef2f1; --ok:#1d6b3a;
+  --display:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --paper:#121917; --ink:#e6ecea; --muted:#9fb0ad; --rule:#2c3a37;
+    --accent:#7fd1c9; --accent-soft:#17302d; --warn:#ffb27a; --warn-soft:#3a2415;
+    --code-bg:#1a2422; --ok:#7fd19b; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --paper:#121917; --ink:#e6ecea; --muted:#9fb0ad; --rule:#2c3a37;
+  --accent:#7fd1c9; --accent-soft:#17302d; --warn:#ffb27a; --warn-soft:#3a2415;
+  --code-bg:#1a2422; --ok:#7fd19b; color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--body);font-size:16px;line-height:1.55}
+main{max-width:760px;margin:0 auto;padding:40px 20px 80px}
+header{border-bottom:2px solid var(--accent);padding-bottom:16px;margin-bottom:28px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin:0 0 6px}
+h1{font-family:var(--display);font-size:30px;line-height:1.15;margin:0 0 8px;text-wrap:balance}
+h2{font-family:var(--display);font-size:20px;margin:40px 0 12px;padding-top:8px;text-wrap:balance}
+h2 .n{display:inline-block;min-width:30px;color:var(--accent);font-family:var(--mono);font-weight:500}
+h3{font-size:16px;margin:20px 0 8px}
+p{margin:0 0 12px;max-width:65ch}
+.lede{color:var(--muted);font-size:17px}
+ol,ul{margin:0 0 14px;padding-left:24px}
+li{margin:0 0 8px}
+li>ul,li>ol{margin-top:6px}
+code{font-family:var(--mono);font-size:.92em;background:var(--code-bg);padding:1px 5px;border-radius:3px}
+pre{font-family:var(--mono);font-size:13px;line-height:1.5;background:var(--code-bg);padding:12px 14px;border-radius:6px;overflow-x:auto;margin:8px 0 14px}
+pre code{background:none;padding:0}
+table{border-collapse:collapse;width:100%;margin:8px 0 16px;font-size:15px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+td code,th code{white-space:nowrap}
+.wrap{overflow-x:auto}
+.note{background:var(--accent-soft);border-left:4px solid var(--accent);padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0}
+.warn{background:var(--warn-soft);border-left:4px solid var(--warn);padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0}
+.warn strong{color:var(--warn)}
+.ok{color:var(--ok);font-weight:600}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media (max-width:620px){.grid2{grid-template-columns:1fr}}
+.card{border:1px solid var(--rule);border-radius:8px;padding:14px 16px}
+.card h3{margin-top:0}
+details{border:1px solid var(--rule);border-radius:8px;padding:10px 14px;margin:12px 0}
+summary{cursor:pointer;font-weight:600}
+summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.check li{list-style:none;position:relative;padding-left:4px}
+.check li::before{content:"☐";position:absolute;left:-22px;color:var(--accent)}
+footer{margin-top:48px;padding-top:14px;border-top:1px solid var(--rule);color:var(--muted);font-size:13px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <p class="eyebrow">SIT Smart Gate · hardware team · firmware v3.1 · 1 Jan 2027</p>
+  <h1>Barrier firmware v3.0 → v3.1: what to change</h1>
+  <p class="lede">Your v3.0 works as planned. v3.1 adds the three things the desktop app now needs and changes nothing else: no pin, no motor logic, no change to the physical inputs having priority.</p>
+</header>
+
+<div class="note">
+  <strong>What v3.1 adds</strong>
+  <ol>
+    <li><code>SET STEPDELAY n</code>: the app can change the motor speed at runtime. The compiled value stays the default; a reset restores it.</li>
+    <li><code>EVENT OPENED</code> / <code>EVENT CLOSED</code>: the board tells the app when an OPEN or CLOSE has reached its limit switch.</li>
+    <li>A <code>both()</code> helper so every line goes to USB and Bluetooth with one call.</li>
+  </ol>
+  The complete file is in the repository: <code>firmware/arduino_uno_stepper/arduino_uno_stepper.ino</code> (branch <code>plate-only</code>). You can flash that file as is, or apply the eight edits below to your copy.
+</div>
+
+<h2><span class="n">A</span>The edits, top to bottom</h2>
+<h3><span class="n">1</span>Top of the file, after <code>#define STEP_DELAY 100</code></h3><p>Add the allowed range for the step delay.</p><div class="card"><h3>Add</h3><pre><code>#define STEP_DELAY 100          // default, microseconds per half step
+#define STEP_DELAY_MIN 20
+#define STEP_DELAY_MAX 5000</code></pre></div><h3><span class="n">2</span>After <code>int remoteDirection = 0;</code></h3><p>The step delay becomes a variable. It starts at the compiled default; the app may change it with SET; a reset puts it back.</p><div class="card"><h3>Add</h3><pre><code>// Runtime settings. Start at the compiled defaults; the desktop app may
+// override them with SET after it connects. A reset restores the defaults.
+unsigned int stepDelay = STEP_DELAY;</code></pre></div><h3><span class="n">3</span>Before <code>void handle(...)</code></h3><p>One helper that prints a line to USB and Bluetooth. Used by the events below and by HELLO.</p><div class="card"><h3>Add</h3><pre><code>// ------------ SEND TO BOTH LINKS ------------
+
+void both(const char *line) {
+
+  Serial.println(line);
+  BT.println(line);
+}</code></pre></div><h3><span class="n">4</span>Inside <code>handle()</code>, just before the last <code>else { answer = &quot;ERR UNKNOWN&quot;; }</code></h3><p>The SET command. Today it knows one key, STEPDELAY. To add another setting later, add one more <code>if (key == ...)</code> block in the same place.</p><div class="card"><h3>Add</h3><pre><code>  // SET &lt;KEY&gt; &lt;VALUE&gt;  — runtime override of a setting
+  else if (cmd.startsWith(&quot;SET &quot;)) {
+
+    int sp = cmd.indexOf(&#x27; &#x27;, 4);
+    String key = (sp &gt; 0) ? cmd.substring(4, sp) : cmd.substring(4);
+    long value = (sp &gt; 0) ? cmd.substring(sp + 1).toInt() : -1;
+
+    if (key == &quot;STEPDELAY&quot;) {
+
+      if (value &gt;= STEP_DELAY_MIN &amp;&amp; value &lt;= STEP_DELAY_MAX) {
+
+        stepDelay = (unsigned int)value;
+        answer = &quot;ACK SET STEPDELAY &quot; + String(stepDelay);
+      }
+
+      else {
+
+        answer = &quot;ERR RANGE&quot;;
+      }
+    }
+
+    else {
+
+      answer = &quot;ERR UNKNOWN&quot;;
+    }
+  }</code></pre></div><h3><span class="n">5</span>Inside <code>generateStep()</code></h3><p>Use the variable instead of the constant (two lines).</p><div class="grid2"><div class="card"><h3>Before</h3><pre><code>  delayMicroseconds(STEP_DELAY);
+  ...
+  delayMicroseconds(STEP_DELAY);</code></pre></div><div class="card"><h3>After</h3><pre><code>  delayMicroseconds(stepDelay);
+  ...
+  delayMicroseconds(stepDelay);</code></pre></div></div><h3><span class="n">6</span>End of <code>setup()</code></h3><p>New version number, one line instead of two.</p><div class="grid2"><div class="card"><h3>Before</h3><pre><code>  Serial.println(&quot;HELLO SIT-BARRIER-UNO-BT 3.0&quot;);
+
+  BT.println(&quot;HELLO SIT-BARRIER-UNO-BT 3.0&quot;);</code></pre></div><div class="card"><h3>After</h3><pre><code>  both(&quot;HELLO SIT-BARRIER-UNO-BT 3.1&quot;);</code></pre></div></div><h3><span class="n">7</span>Inside <code>loop()</code>, section <em>5. Limit switch protection</em></h3><p>When a remote OPEN or CLOSE reaches its limit, tell the PC once. CW limit = arm down = <code>EVENT CLOSED</code>; CCW limit = arm up = <code>EVENT OPENED</code>. A physical CW/CCW input reaching the limit sends nothing, because <code>remoteDirection</code> is 0 by then. This is what lets the app count its auto-close from the arm being fully up, and cancel it when the arm is already down.</p><div class="grid2"><div class="card"><h3>Before</h3><pre><code>  if (direction == 1 &amp;&amp; cwLimit) {
+
+    direction = 0;
+    remoteDirection = 0;
+  }
+
+  if (direction == -1 &amp;&amp; ccwLimit) {
+
+    direction = 0;
+    remoteDirection = 0;
+  }</code></pre></div><div class="card"><h3>After</h3><pre><code>  if (direction == 1 &amp;&amp; cwLimit) {
+
+    if (remoteDirection == 1) both(&quot;EVENT CLOSED&quot;);
+
+    direction = 0;
+    remoteDirection = 0;
+  }
+
+  if (direction == -1 &amp;&amp; ccwLimit) {
+
+    if (remoteDirection == -1) both(&quot;EVENT OPENED&quot;);
+
+    direction = 0;
+    remoteDirection = 0;
+  }</code></pre></div></div><h3><span class="n">8</span>Inside <code>loop()</code>, section <em>7. Physical push button event</em></h3><p>Optional tidy-up, same behaviour.</p><div class="grid2"><div class="card"><h3>Before</h3><pre><code>      Serial.println(&quot;EVENT BUTTON&quot;);
+      BT.println(&quot;EVENT BUTTON&quot;);</code></pre></div><div class="card"><h3>After</h3><pre><code>      both(&quot;EVENT BUTTON&quot;);</code></pre></div></div>
+
+<h2><span class="n">B</span>Test it in the Serial Monitor</h2>
+<p>115200 baud, line ending <em>Newline</em>. Type the left column; expect the middle column.</p>
+<div class="wrap"><table>
+  <tr><th>You type</th><th>Board answers</th><th>Check</th></tr>
+  <tr><td><code>PING</code></td><td><code>PONG</code></td><td>as before</td></tr><tr><td><code>SET STEPDELAY 80</code></td><td><code>ACK SET STEPDELAY 80</code></td><td>the next OPEN/CLOSE runs faster</td></tr><tr><td><code>SET STEPDELAY 5</code></td><td><code>ERR RANGE</code></td><td>below the minimum of 20</td></tr><tr><td><code>SET FOO 1</code></td><td><code>ERR UNKNOWN</code></td><td>unknown key</td></tr><tr><td><code>OPEN</code></td><td><code>ACK OPEN, then EVENT OPENED when the CCW limit is hit</code></td><td>arm fully up</td></tr><tr><td><code>CLOSE</code></td><td><code>ACK CLOSE, then EVENT CLOSED when the CW limit is hit</code></td><td>arm fully down</td></tr><tr><td><code>press the reset button</code></td><td><code>HELLO SIT-BARRIER-UNO-BT 3.1</code></td><td>step delay is back to 100</td></tr>
+</table></div>
+
+<h2><span class="n">C</span>How the desktop app uses this</h2>
+<ul>
+  <li><strong>Settings → Barrier Controller → Board parameters</strong>, for example <code>STEPDELAY=80</code>. The app sends <code>SET STEPDELAY 80</code> every time it connects, right after <code>PING</code>, and shows the answer in the status strip. Nothing needs to be saved on the board.</li>
+  <li><strong>Auto-close after N s</strong>: the app sends <code>CLOSE</code> N seconds after the arm was confirmed open. With v3.1 that count starts at <code>EVENT OPENED</code>, so N is the time the arm stays fully up. A new car restarts the count; <code>EVENT CLOSED</code> cancels it.</li>
+  <li><strong>Close barrier</strong> button: the guard can send <code>CLOSE</code> early. If a car is allowed while the arm is closing, the app sends <code>OPEN</code> and the arm reverses, as your v3.0 logic already does.</li>
+  <li>To try a value without touching the app: <code>scripts/barrier_check.py serial --port COM5 --send "SET STEPDELAY 80"</code>.</li>
+</ul>
+</main>
+</body>
+</html>

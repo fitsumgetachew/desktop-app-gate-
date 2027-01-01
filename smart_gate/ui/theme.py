@@ -170,6 +170,24 @@ QFrame#SyncStrip QLabel {{
     color: {TEXT_SECONDARY};
     font-size: {FONT_SIZE_SMALL};
 }}
+QFrame#SyncStrip QPushButton#CloseBarrierButton {{
+    background-color: {ORANGE};
+    border: none;
+    border-radius: 3px;
+    color: {WHITE};
+    font-size: {FONT_SIZE_SMALL};
+    font-weight: 600;
+    padding: 2px 10px;
+    min-height: 22px;
+    max-height: 22px;
+}}
+QFrame#SyncStrip QPushButton#CloseBarrierButton:hover {{
+    background-color: {ORANGE_ALT};
+}}
+QFrame#SyncStrip QPushButton#CloseBarrierButton:disabled {{
+    background-color: rgba(0,0,0,0.12);
+    color: {TEXT_SECONDARY};
+}}
 
 /* ── Panels ───────────────────────────────────────────────────── */
 QFrame#LeftPanel, QFrame#RightPanel {{

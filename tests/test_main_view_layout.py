@@ -21,7 +21,7 @@ WIDGETS = [
     "allow_button", "deny_button", "capture_button", "events_table",
     "reason_dropdown", "note_input", "status_result_label", "offline_banner",
     "stop_auto_button", "ack_alarm_button", "register_vehicle_button",
-    "barrier_signal_label", "fullscreen_button",
+    "barrier_signal_label", "fullscreen_button", "close_barrier_button",
 ]
 METHODS = [
     "update_frame", "set_camera_status", "set_online_status", "set_user",
@@ -32,6 +32,7 @@ METHODS = [
     "set_presence_hint", "set_plate_text", "set_plate_detected",
     "clear_plate_detected", "set_environment", "show_notice",
     "flash_barrier_signal", "enable_not_found_actions", "is_check_online",
+    "set_barrier_status", "set_barrier_controls",
 ]
 
 
@@ -96,3 +97,11 @@ def test_flashing_twice_restarts_rather_than_stacking(view):
     view.flash_barrier_signal()
 
     assert not view.barrier_signal_label.isHidden()
+
+
+def test_the_close_barrier_button_waits_for_a_connected_board(view):
+    assert not view.close_barrier_button.isEnabled()
+    view.set_barrier_controls(True)
+    assert view.close_barrier_button.isEnabled()
+    view.set_barrier_controls(False)
+    assert not view.close_barrier_button.isEnabled()

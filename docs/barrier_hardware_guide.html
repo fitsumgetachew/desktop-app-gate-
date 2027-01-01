@@ -120,13 +120,14 @@ a{color:var(--accent)}
   <tr><td><code>OPEN</code></td><td><code>ACK OPEN</code></td><td>Pulse the open contact. Reply as soon as the pulse starts, not when the arm is up.</td></tr>
   <tr><td><code>CLOSE</code></td><td><code>ACK CLOSE</code></td><td>Drive the arm down. The PC sends it when its <em>auto-close</em> timer runs out (see section 6), until the gate has its own closing sensor. <code>ERR UNKNOWN</code> only if no close drive is fitted.</td></tr>
   <tr><td><code>STATUS</code></td><td><code>STATUS OPEN</code> / <code>STATUS CLOSED</code> / <code>STATUS MOVING</code> / <code>STATUS UNKNOWN</code></td><td>From the limit switches. <code>UNKNOWN</code> if none are fitted.</td></tr>
+  <tr><td><code>SET STEPDELAY 80</code></td><td><code>ACK SET STEPDELAY 80</code> or <code>ERR RANGE</code></td><td>Runtime override of a setting (here the step delay, µs, 20..5000). The PC sends its overrides every time it connects; a reset returns the board to its compiled defaults. Unknown key: <code>ERR UNKNOWN</code>.</td></tr>
   <tr><td>anything else</td><td><code>ERR UNKNOWN</code></td><td>Never stay silent.</td></tr>
 </table></div>
 <h3>Board speaks first (the two-way part)</h3>
 <div class="wrap"><table>
   <tr><th>Board sends</th><th>When</th></tr>
   <tr><td><code>HELLO SIT-BARRIER-1 1.0</code></td><td>Once, on boot, to both links.</td></tr>
-  <tr><td><code>EVENT OPENED</code> / <code>EVENT CLOSED</code></td><td>A limit switch closes.</td></tr>
+  <tr><td><code>EVENT OPENED</code> / <code>EVENT CLOSED</code></td><td>An OPEN / CLOSE reached its limit switch: the arm is really up / down. Sent once per motion.</td></tr>
   <tr><td><code>EVENT BUTTON</code></td><td>The manual button is pressed.</td></tr>
   <tr><td><code>EVENT FAULT &lt;short text&gt;</code></td><td>Anything wrong the board can detect.</td></tr>
 </table></div>
@@ -201,6 +202,11 @@ BARRIER_BT_CHANNEL=1</code></pre></div>
   The PC sends <code>CLOSE</code> that many seconds after the arm was confirmed open: after <code>ACK OPEN</code>, or after the board's own <code>EVENT OPENED</code> if it sends one, whichever comes last.
   Another car (another <code>OPEN</code>) restarts the countdown. <code>EVENT CLOSED</code> or <code>EVENT FAULT</code> cancels it.
   <code>0</code> switches it off, which is the setting to use once the sensor closes the arm. The board must answer <code>CLOSE</code> with <code>ACK CLOSE</code> and drive the arm down.
+  The guard also has a <strong>Close barrier</strong> button in the app's status strip: it sends <code>CLOSE</code> at once and cancels the countdown. A new car during the countdown, or while the arm is closing, sends <code>OPEN</code> again: the arm reverses and the countdown restarts.
+</div>
+<div class="note">
+  <strong>Board parameters from the app.</strong>
+  <em>Settings → Barrier Controller → Board parameters</em> (or <code>BARRIER_TUNING=STEPDELAY=80</code> in <code>.env</code>) lists <code>KEY=VALUE</code> pairs. The PC sends each as <code>SET KEY VALUE</code> every time the link comes up, right after the connect <code>PING</code>, and shows the board's answer in the status strip. Keep the compiled defaults in the firmware; the app owns the overrides. To try a value before changing the app: <code>scripts/barrier_check.py serial --port COM5 --send "SET STEPDELAY 80"</code>.
 </div>
 <p>Save, and the status strip under the header shows <code>Barrier: Connected (USB /dev/ttyUSB0 @ 115200)</code>. From then on every ALLOW sends <code>OPEN</code>, the strip shows <code>Barrier: OPEN acknowledged — closes in 10 s</code> (when auto-close is on), and any <code>EVENT</code> from the board replaces that text as it arrives. A missed acknowledgement shows red: <code>Barrier: NO ACK for OPEN, open manually</code>.</p>
 

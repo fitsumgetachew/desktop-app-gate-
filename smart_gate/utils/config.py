@@ -116,6 +116,9 @@ class AppConfig:
     # Seconds after "barrier open" before the app sends CLOSE. 0 = never:
     # the gate's own sensor closes it. A stop-gap until that sensor exists.
     barrier_auto_close_seconds: int = 0
+    # Board overrides sent on every connect as "SET KEY VALUE" lines, written
+    # here as "KEY=VALUE" pairs, e.g. "STEPDELAY=80". Empty = board defaults.
+    barrier_tuning: str = ""
 
     # Which server this station belongs to. Derived, never stored: the base
     # URL is the single source of truth, and a stored copy could drift.
@@ -290,6 +293,7 @@ def load_config() -> AppConfig:
         barrier_auto_close_seconds=max(
             0, _parse_int("BARRIER_AUTO_CLOSE_SECONDS", get("BARRIER_AUTO_CLOSE_SECONDS", "0"), 0)
         ),
+        barrier_tuning=str(get("BARRIER_TUNING", "") or "").strip(),
     )
 
 
@@ -333,6 +337,7 @@ def save_config(config: AppConfig) -> None:
         f"BARRIER_BT_MAC={config.barrier_bt_mac}",
         f"BARRIER_BT_CHANNEL={config.barrier_bt_channel}",
         f"BARRIER_AUTO_CLOSE_SECONDS={config.barrier_auto_close_seconds}",
+        f"BARRIER_TUNING={config.barrier_tuning}",
         # Written on one line, after the scalars it supersedes, so a human
         # reading the file sees the legacy keys first and this as the detail.
         f"CAMERAS={cameras_to_json(config.cameras)}",

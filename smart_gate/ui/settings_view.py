@@ -3,7 +3,10 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from smart_gate.services.camera_discovery import DiscoveryWorker
-from smart_gate.services.barrier_link import transport_factory_from_settings
+from smart_gate.services.barrier_link import (
+    transport_factory_from_settings,
+    tuning_commands,
+)
 from smart_gate.ui.theme import (
     BORDER,
     DAINTREE,
@@ -419,7 +422,18 @@ class SettingsPage(QtWidgets.QWidget):
         bar_form.addRow("Baud rate", self.barrier_baud)
         bar_form.addRow("Bluetooth MAC", self.barrier_bt_mac)
         bar_form.addRow("RFCOMM channel", self.barrier_bt_channel)
+        self.barrier_tuning = QtWidgets.QLineEdit()
+        self.barrier_tuning.setMinimumHeight(34)
+        self.barrier_tuning.setPlaceholderText("STEPDELAY=100   (KEY=VALUE pairs; empty = board defaults)")
+        self.barrier_tuning.setToolTip(
+            "Settings sent to the board every time the link connects, as\n"
+            "SET KEY VALUE lines. The board keeps its compiled defaults; these\n"
+            "override them until it is reset. Example: STEPDELAY=80 makes the\n"
+            "motor faster (microseconds per half step, 20..5000)."
+        )
+
         bar_form.addRow("Auto-close after", self.barrier_auto_close)
+        bar_form.addRow("Board parameters", self.barrier_tuning)
         self.barrier_transport.currentIndexChanged.connect(self._refresh_barrier_fields)
         self._refresh_barrier_fields()
         card_layout.addWidget(barrier_group)
@@ -505,6 +519,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.barrier_bt_mac.setEnabled(bt_on)
         self.barrier_bt_channel.setEnabled(bt_on)
         self.barrier_auto_close.setEnabled(serial_on or bt_on)
+        self.barrier_tuning.setEnabled(serial_on or bt_on)
 
     def _refresh_environment_hint(self, text: str = "") -> None:
         label = environment_label(text or self.api_base_url.text())
@@ -540,6 +555,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.barrier_bt_mac.setText(config.barrier_bt_mac)
         self.barrier_bt_channel.setValue(max(1, config.barrier_bt_channel))
         self.barrier_auto_close.setValue(max(0, config.barrier_auto_close_seconds))
+        self.barrier_tuning.setText(config.barrier_tuning)
         self._refresh_barrier_fields()
 
     def _save(self) -> None:
@@ -572,7 +588,9 @@ class SettingsPage(QtWidgets.QWidget):
         config.barrier_bt_mac = self.barrier_bt_mac.text().strip().upper()
         config.barrier_bt_channel = int(self.barrier_bt_channel.value())
         config.barrier_auto_close_seconds = int(self.barrier_auto_close.value())
+        config.barrier_tuning = " ".join(self.barrier_tuning.text().upper().split())
         try:
+            tuning_commands(config.barrier_tuning)
             transport_factory_from_settings(
                 config.barrier_transport,
                 config.barrier_serial_port,

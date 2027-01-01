@@ -236,7 +236,7 @@ def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path)
     path.write_text(
         "BARRIER_TRANSPORT=bluetooth\nBARRIER_BT_MAC=aa:bb:cc:dd:ee:ff\n"
         "BARRIER_BT_CHANNEL=2\nBARRIER_SERIAL_PORT=COM7\nBARRIER_BAUD=57600\n"
-        "BARRIER_AUTO_CLOSE_SECONDS=12\n"
+        "BARRIER_AUTO_CLOSE_SECONDS=12\nBARRIER_TUNING=STEPDELAY=80 MAXRUN=15000\n"
     )
     monkeypatch.setenv("APP_CONFIG_PATH", str(path))
     config = load_config()
@@ -246,12 +246,14 @@ def test_barrier_settings_round_trip_through_the_env_file(monkeypatch, tmp_path)
     assert config.barrier_serial_port == "COM7"
     assert config.barrier_baud == 57600
     assert config.barrier_auto_close_seconds == 12
+    assert config.barrier_tuning == "STEPDELAY=80 MAXRUN=15000"
 
     save_config(config)
     text = path.read_text()
     assert "BARRIER_TRANSPORT=bluetooth" in text
     assert "BARRIER_BT_MAC=AA:BB:CC:DD:EE:FF" in text
     assert "BARRIER_AUTO_CLOSE_SECONDS=12" in text
+    assert "BARRIER_TUNING=STEPDELAY=80 MAXRUN=15000" in text
 
 
 def test_a_negative_auto_close_means_off(monkeypatch, tmp_path):

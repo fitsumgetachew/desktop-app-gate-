@@ -24,6 +24,11 @@ Where things are stored (per Windows user):
 First start needs internet to reach the portal for sign-in. The plate reader
 works fully offline: all models are inside this folder.
 
+Barrier: the app opens it on every ALLOW and closes it after the "Auto-close
+after" seconds set in Settings. The "Close barrier" button in the status strip
+closes it at once. "Board parameters" (for example STEPDELAY=80) are sent to
+the board every time it connects.
+
 Barrier over Bluetooth on Windows: pair the controller in Settings >
 Bluetooth, then either use BARRIER_TRANSPORT=bluetooth with its MAC, or the
 "Outgoing" COM port Windows created with BARRIER_TRANSPORT=serial and

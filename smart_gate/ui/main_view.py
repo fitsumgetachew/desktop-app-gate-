@@ -247,12 +247,20 @@ class MainGateView(QtWidgets.QWidget):
         # this screen depends on actually there?
         self.barrier_status_label = QtWidgets.QLabel("Barrier: not configured")
         self.barrier_status_label.setObjectName("BarrierStatus")
+        # Close early: the car is through, no need to wait for the auto-close
+        # timer. Enabled only while a board is actually connected.
+        self.close_barrier_button = QtWidgets.QPushButton("Close barrier")
+        self.close_barrier_button.setObjectName("CloseBarrierButton")
+        self.close_barrier_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.close_barrier_button.setToolTip("Send CLOSE to the barrier board now")
+        self.close_barrier_button.setEnabled(False)
 
         layout.addWidget(self.sync_status_label)
         layout.addWidget(self.last_sync_label)
         layout.addWidget(self.next_sync_label)
         layout.addStretch(1)
         layout.addWidget(self.barrier_status_label)
+        layout.addWidget(self.close_barrier_button)
         layout.addSpacing(16)
         layout.addWidget(self.camera_status_label)
 
@@ -583,6 +591,10 @@ class MainGateView(QtWidgets.QWidget):
     def set_camera_status(self, connected: bool, message: str) -> None:
         status = "Connected" if connected else "Disconnected"
         self.camera_status_label.setText(f"Camera: {status} - {message}")
+
+    def set_barrier_controls(self, enabled: bool) -> None:
+        """Only a connected board can be told to close."""
+        self.close_barrier_button.setEnabled(bool(enabled))
 
     def set_barrier_status(self, text: str, level: str = "normal") -> None:
         """Barrier link state. ``level``: normal, ok, warn or alarm.

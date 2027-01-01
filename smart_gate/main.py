@@ -22,6 +22,8 @@ from smart_gate.models.domain import VehicleRecord
 from smart_gate.services.alarm_service import AlarmService
 from smart_gate.services.barrier_link import (
     BarrierLink,
+    CMD_CLOSE,
+    tuning_commands,
     CMD_OPEN,
     transport_factory_from_settings,
 )
@@ -492,6 +494,7 @@ class AppWindow(QtWidgets.QMainWindow):
             device_id=self.device.device_id,
         )
         self.main_view = MainGateView()
+        self.main_view.close_barrier_button.clicked.connect(self._close_barrier_now)
         # The controller flashes the indicator through the view; wired here
         # rather than in the view so the decision path stays testable
         # without Qt.
@@ -1016,6 +1019,7 @@ class AppWindow(QtWidgets.QMainWindow):
             self.main_view.set_barrier_status(f"misconfigured — {exc}", "warn")
         if factory is None:
             self.barrier = VisualBarrierController(flash)
+            self.main_view.set_barrier_controls(False)
             if self.config.barrier_transport == "none":
                 self.main_view.set_barrier_status("not configured")
             return
@@ -1024,6 +1028,7 @@ class AppWindow(QtWidgets.QMainWindow):
             listener=self._barrier_events,
             after=previous,
             auto_close_seconds=self.config.barrier_auto_close_seconds,
+            setup_commands=tuning_commands(self.config.barrier_tuning),
         )
         self.barrier = LinkedBarrierController(self.barrier_link, flash)
         self.main_view.set_barrier_status("connecting…", "warn")
@@ -1037,7 +1042,18 @@ class AppWindow(QtWidgets.QMainWindow):
             link.stop(timeout=0.5)
         return link
 
+    def _close_barrier_now(self) -> None:
+        """The guard's "close it now" button: the car is through, no need to
+        wait for the auto-close timer. The board's ACK cancels the timer."""
+        link = self.barrier_link
+        if link is None or not link.connected:
+            self.main_view.set_barrier_status("not connected — cannot send CLOSE", "warn")
+            return
+        logger.info("Barrier: manual CLOSE from the operator")
+        link.send(CMD_CLOSE)
+
     def _on_barrier_link(self, connected: bool, message: str) -> None:
+        self.main_view.set_barrier_controls(connected)
         if connected:
             self.main_view.set_barrier_status(message, "ok")
         else:

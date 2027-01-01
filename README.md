@@ -257,6 +257,8 @@ back in the status strip (`Barrier: OPEN acknowledged`, or a red
 lines (limit switches, manual button, faults) show up as they arrive.
 
 - Protocol, transports and the reconnect/ack rules: `services/barrier_link.py`
+- Deployed firmware (Arduino UNO + HC-05/06 + stepper driver, v3.1):
+  `firmware/arduino_uno_stepper/arduino_uno_stepper.ino`
 - Reference ESP32 firmware (USB serial + Bluetooth Classic SPP, one handler):
   `firmware/esp32_barrier/esp32_barrier.ino`
 - Settings → **Barrier Controller**, or in `.env`: `BARRIER_TRANSPORT`
@@ -266,7 +268,14 @@ lines (limit switches, manual button, faults) show up as they arrive.
   / Settings → *Auto-close after*. The app sends `CLOSE` that many seconds
   after the barrier was confirmed open (`ACK OPEN` or the board's `EVENT
   OPENED`); another OPEN restarts the countdown, `EVENT CLOSED` cancels it.
-  0 = never (default).
+  0 = never (default). The **Close barrier** button in the status strip sends
+  `CLOSE` at once (the car is through, no need to wait), which also cancels
+  the countdown.
+- **Board parameters**: `BARRIER_TUNING` / Settings → *Board parameters*, e.g.
+  `STEPDELAY=80`. Sent to the board as `SET STEPDELAY 80` on every connect, so
+  the firmware keeps its compiled defaults and the app owns the overrides.
+  The board answers `ACK SET STEPDELAY 80` or `ERR RANGE`. Try a value from the
+  check tool first: `scripts/barrier_check.py serial --port COM5 --send "SET STEPDELAY 80"`.
 - Acceptance check with the app's own link code:
 
 ```bash

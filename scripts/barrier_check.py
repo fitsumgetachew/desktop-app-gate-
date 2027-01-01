@@ -88,7 +88,7 @@ class Printer:
         self.events.append(line)
 
 
-def run_check(factory, listen_seconds: int, wait: bool = False) -> int:
+def run_check(factory, listen_seconds: int, wait: bool = False, extra=()) -> int:
     printer = Printer()
     # In wait mode retry every few seconds instead of backing off to 30 s, so
     # the test starts within moments of the other side becoming ready.
@@ -104,7 +104,7 @@ def run_check(factory, listen_seconds: int, wait: bool = False) -> int:
             log("RESULT: could not connect (see LINK DOWN above)")
             return 2
         all_ok = True
-        for command in SEQUENCE:
+        for command in SEQUENCE + [c.strip().upper() for c in extra if c.strip()]:
             printer.replies.pop(command, None)
             link.send(command)
             with printer.lock:
@@ -192,6 +192,11 @@ class FakeBoard:
         if cmd == "CLOSE":
             self.state = "CLOSED"
             return "ACK CLOSE"
+        if cmd.startswith("SET "):
+            parts = cmd.split()
+            if len(parts) == 3 and parts[2].lstrip("-").isdigit():
+                return f"ACK SET {parts[1]} {int(parts[2])}"
+            return "ERR RANGE"
         return "ERR UNKNOWN"
 
 
@@ -341,11 +346,15 @@ def main() -> int:
     s.add_argument("--baud", type=int, default=115200)
     s.add_argument("--listen", type=int, default=10)
     s.add_argument("--wait", action="store_true", help="keep retrying until the board answers")
+    s.add_argument("--send", action="append", default=[], metavar="CMD",
+                   help='extra command after the standard ones, e.g. --send "SET STEPDELAY 80"')
     b = sub.add_parser("bluetooth", help="check a Bluetooth Classic SPP link")
     b.add_argument("--mac", required=True)
     b.add_argument("--channel", type=int, default=1)
     b.add_argument("--listen", type=int, default=10)
     b.add_argument("--wait", action="store_true", help="keep retrying until the board answers")
+    b.add_argument("--send", action="append", default=[], metavar="CMD",
+                   help='extra command after the standard ones, e.g. --send "SET STEPDELAY 80"')
     sub.add_parser("selftest", help="prove this checker over a virtual cable")
     m = sub.add_parser("monitor", help="raw two-way terminal (serial or Bluetooth)")
     m.add_argument("--port")
@@ -374,8 +383,8 @@ def main() -> int:
             pass
         return 0
     if args.mode == "serial":
-        return run_check(lambda: SerialTransport(args.port, args.baud), args.listen, args.wait)
-    return run_check(lambda: BluetoothTransport(args.mac, args.channel), args.listen, args.wait)
+        return run_check(lambda: SerialTransport(args.port, args.baud), args.listen, args.wait, args.send)
+    return run_check(lambda: BluetoothTransport(args.mac, args.channel), args.listen, args.wait, args.send)
 
 
 if __name__ == "__main__":

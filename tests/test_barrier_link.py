@@ -19,6 +19,7 @@ from smart_gate.services.barrier_link import (
     is_reply_to,
     reply_is_ok,
     transport_factory_from_settings,
+    tuning_commands,
 )
 from smart_gate.services.barrier_controller import (
     BarrierController,
@@ -535,3 +536,91 @@ def test_a_pending_close_survives_a_reconnect():
     # Back up: the arm is still up, so the close still happens.
     assert wait_for(lambda: "CLOSE" in board.sent, timeout=3)
     link.stop()
+
+
+# ── Board tuning: SET commands pushed on every connect ────────────────
+
+
+def test_tuning_text_becomes_set_commands():
+    assert tuning_commands("STEPDELAY=80") == ["SET STEPDELAY 80"]
+    assert tuning_commands(" stepdelay=80, maxrun=15000;") == [
+        "SET STEPDELAY 80", "SET MAXRUN 15000"]
+    assert tuning_commands("") == []
+
+
+@pytest.mark.parametrize("bad", ["STEPDELAY", "STEPDELAY=fast", "=5", "step delay=5"])
+def test_bad_tuning_text_is_refused(bad):
+    with pytest.raises(ValueError):
+        tuning_commands(bad)
+
+
+def test_a_set_is_answered_by_an_ack_that_echoes_the_value():
+    assert is_reply_to("SET STEPDELAY 80", "ACK SET STEPDELAY 80")
+    assert is_reply_to("SET STEPDELAY 80", "ERR RANGE")
+    assert not is_reply_to("SET STEPDELAY 80", "ACK OPEN")
+    assert reply_is_ok("SET STEPDELAY 80", "ACK SET STEPDELAY 80")
+    assert not reply_is_ok("SET STEPDELAY 80", "ERR RANGE")
+
+
+def test_setup_commands_are_sent_right_after_connecting():
+    board = FakeController(script={"SET STEPDELAY 80": "ACK SET STEPDELAY 80"})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.5, ping_interval=60,
+                       setup_commands=["set stepdelay 80"])
+    link.start()
+    assert rec.connected.wait(3)
+    assert wait_for(lambda: ("SET STEPDELAY 80", "ACK SET STEPDELAY 80", True) in rec.replies)
+    assert board.sent[:2] == ["PING", "SET STEPDELAY 80"]
+    link.stop()
+
+
+def test_setup_commands_are_reapplied_on_every_reconnect():
+    board = FakeController(script={"SET STEPDELAY 80": "ACK SET STEPDELAY 80"})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.3, ping_interval=60,
+                       max_backoff=0.1, setup_commands=["SET STEPDELAY 80"])
+    link.start()
+    assert rec.connected.wait(3)
+    board.script["STATUS"] = None
+    link.send("STATUS")                         # unanswered: link goes down
+    assert rec.disconnected.wait(3)
+    board.script["STATUS"] = "STATUS CLOSED"
+    assert wait_for(lambda: board.sent.count("SET STEPDELAY 80") == 2, timeout=3)
+    link.stop()
+
+
+def test_a_rejected_setting_is_reported_but_the_link_stays_up():
+    board = FakeController(script={"SET STEPDELAY 5": "ERR RANGE"})
+    rec = Recorder()
+    link = BarrierLink(lambda: board, listener=rec, ack_timeout=0.5, ping_interval=60,
+                       setup_commands=["SET STEPDELAY 5"])
+    link.start()
+    assert rec.connected.wait(3)
+    assert wait_for(lambda: ("SET STEPDELAY 5", "ERR RANGE", False) in rec.replies)
+    link.signal_open()
+    assert wait_for(lambda: ("OPEN", "ACK OPEN", True) in rec.replies)
+    assert link.connected
+    link.stop()
+
+
+def test_send_accepts_a_set_line_and_refuses_a_malformed_one(linked):
+    board, rec, link = linked
+    board.script["SET STEPDELAY 120"] = "ACK SET STEPDELAY 120"
+    link.send("set  stepdelay 120")
+    assert wait_for(lambda: "SET STEPDELAY 120" in board.sent)
+    link.send("SET STEPDELAY")                  # no value
+    link.send("SET")
+    time.sleep(0.3)
+    assert board.sent.count("SET STEPDELAY 120") == 1
+    assert "SET STEPDELAY" not in board.sent and "SET" not in board.sent
+
+
+def test_a_manual_close_cancels_the_auto_close(auto_closing):
+    board, rec, link = auto_closing
+    link.signal_open()
+    assert wait_for(lambda: link.auto_close_pending)
+    link.send("CLOSE")                          # the guard's button
+    assert wait_for(lambda: ("CLOSE", "ACK CLOSE", True) in rec.replies)
+    assert not link.auto_close_pending
+    time.sleep(0.6)
+    assert board.sent.count("CLOSE") == 1

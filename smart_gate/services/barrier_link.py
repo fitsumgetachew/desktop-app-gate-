@@ -10,6 +10,7 @@ side needs exactly one command handler:
     OPEN                      ACK OPEN      (or ERR <reason>)
     CLOSE                     ACK CLOSE     (or ERR <reason>)
     STATUS                    STATUS OPEN | STATUS CLOSED | STATUS MOVING | STATUS UNKNOWN
+    SET <KEY> <VALUE>         ACK SET <KEY> <VALUE>   (or ERR RANGE / ERR UNKNOWN)
                               EVENT <...>   unsolicited, at any time
                               HELLO <name> <version>   once, on boot
 
@@ -36,6 +37,12 @@ OPEN restarts the countdown; ``ACK CLOSE``, ``EVENT CLOSED`` or a FAULT cancels
 it. Unlike a queued OPEN, a pending close is *kept* across a reconnect: the
 car may be long gone, but the arm is still up.
 
+Board tuning: ``setup_commands`` (normally ``SET`` lines built by
+``tuning_commands`` from the BARRIER_TUNING setting) are sent every time the
+link comes up, right after the connect PING. The board keeps its compiled
+defaults; the app owns the overrides and re-applies them on every connect, so
+nothing needs to be stored on the board.
+
 No Qt here: the app adapts the callbacks to signals in ``main.py`` and the
 check tool in ``scripts/barrier_check.py`` prints them.
 """
@@ -44,10 +51,11 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import socket
 import threading
 import time
-from typing import Callable, Optional, Protocol
+from typing import Callable, Iterable, Optional, Protocol, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +69,29 @@ CMD_PING = "PING"
 CMD_OPEN = "OPEN"
 CMD_CLOSE = "CLOSE"
 CMD_STATUS = "STATUS"
-COMMANDS = (CMD_PING, CMD_OPEN, CMD_CLOSE, CMD_STATUS)
+CMD_SET = "SET"
+COMMANDS = (CMD_PING, CMD_OPEN, CMD_CLOSE, CMD_STATUS, CMD_SET)
+
+_TUNING_TOKEN = re.compile(r"^([A-Z][A-Z0-9_]*)=(-?\d+)$")
+
+
+def tuning_commands(text: str) -> list[str]:
+    """Turn ``"STEPDELAY=80 MAXRUN=15000"`` into ``["SET STEPDELAY 80", ...]``.
+
+    Pairs are separated by spaces, commas or semicolons; keys are upper-cased.
+    Raises ValueError on anything else, so the settings page can refuse it.
+    """
+    commands: list[str] = []
+    for token in re.split(r"[\s,;]+", (text or "").strip()):
+        if not token:
+            continue
+        match = _TUNING_TOKEN.match(token.upper())
+        if not match:
+            raise ValueError(
+                f"Board parameter {token!r} must look like KEY=NUMBER, e.g. STEPDELAY=100"
+            )
+        commands.append(f"{CMD_SET} {match.group(1)} {match.group(2)}")
+    return commands
 
 TRANSPORT_NONE = "none"
 TRANSPORT_SERIAL = "serial"
@@ -289,6 +319,9 @@ def is_reply_to(command: str, line: str) -> bool:
         return upper == "PONG"
     if command == CMD_STATUS:
         return upper.startswith("STATUS")
+    if command.startswith(CMD_SET + " "):
+        # The board echoes the value it actually applied.
+        return upper.startswith(f"ACK {CMD_SET} ")
     return upper == f"ACK {command}"
 
 
@@ -313,6 +346,7 @@ class BarrierLink(threading.Thread):
         max_backoff: float = _RECONNECT_MAX,
         after: Optional["BarrierLink"] = None,
         auto_close_seconds: float = 0.0,
+        setup_commands: Sequence[str] = (),
     ) -> None:
         super().__init__(name="BarrierLink", daemon=True)
         self._factory = transport_factory
@@ -331,6 +365,7 @@ class BarrierLink(threading.Thread):
         # Monotonic deadline of the pending auto-close. Touched only on the
         # link thread.
         self._close_due: Optional[float] = None
+        self._setup = [c.strip().upper() for c in setup_commands if c.strip()]
         self._queue: "queue.Queue[str]" = queue.Queue()
         self._stop_event = threading.Event()
         self._connected = threading.Event()
@@ -358,8 +393,10 @@ class BarrierLink(threading.Thread):
 
     def send(self, command: str) -> None:
         """Queue a command. Never blocks, never raises."""
-        command = command.strip().upper()
-        if command not in COMMANDS:
+        command = " ".join(command.strip().upper().split())
+        if command.split(" ", 1)[0] not in COMMANDS or (
+            command.startswith(CMD_SET) and len(command.split()) != 3
+        ):
             logger.warning("Barrier: refusing to send unknown command %r", command)
             return
         self._queue.put(command)
@@ -393,6 +430,12 @@ class BarrierLink(threading.Thread):
                 self._connected.set()
                 backoff = _RECONNECT_MIN
                 self._report_link(True, f"Connected ({self.description})")
+                # Apply the app's overrides before the first real command.
+                for command in self._setup:
+                    if not self._exchange(transport, command):
+                        if self._stop_event.is_set():
+                            break
+                        raise TransportError(f"no reply to {command} within {self._ack_timeout:.0f}s")
                 self._session(transport)
             except TransportError as exc:
                 if not self._stop_event.is_set():

@@ -328,3 +328,14 @@ def test_auto_close_round_trips_through_the_page(page, config):
     page._save()
     assert config.barrier_auto_close_seconds == 8
     assert "BARRIER_AUTO_CLOSE_SECONDS=8" in config.config_path.read_text()
+
+
+def test_board_parameters_are_tidied_and_saved(page, config):
+    config.barrier_transport = "serial"
+    config.barrier_serial_port = "COM3"
+    page.load_from_config(config)
+    assert page.barrier_tuning.isEnabled()
+    page.barrier_tuning.setText("  stepdelay=80   maxrun=15000 ")
+    page._save()
+    assert config.barrier_tuning == "STEPDELAY=80 MAXRUN=15000"
+    assert "BARRIER_TUNING=STEPDELAY=80 MAXRUN=15000" in config.config_path.read_text()
