@@ -1000,7 +1000,7 @@ class AppWindow(QtWidgets.QMainWindow):
         address cannot stop the app: it falls back to the indicator alone and
         says so in the strip.
         """
-        self._stop_barrier_link()
+        previous = self._stop_barrier_link()
         flash = self.main_view.flash_barrier_signal
         try:
             factory = transport_factory_from_settings(
@@ -1019,15 +1019,20 @@ class AppWindow(QtWidgets.QMainWindow):
             if self.config.barrier_transport == "none":
                 self.main_view.set_barrier_status("not configured")
             return
-        self.barrier_link = BarrierLink(factory, listener=self._barrier_events)
+        self.barrier_link = BarrierLink(
+            factory, listener=self._barrier_events, after=previous
+        )
         self.barrier = LinkedBarrierController(self.barrier_link, flash)
         self.main_view.set_barrier_status("connecting…", "warn")
         self.barrier_link.start()
 
-    def _stop_barrier_link(self) -> None:
+    def _stop_barrier_link(self) -> "BarrierLink | None":
+        """Stop the current link without blocking long; return it so a
+        replacement can wait for its thread to finish before dialling."""
         link, self.barrier_link = self.barrier_link, None
         if link is not None:
-            link.stop()
+            link.stop(timeout=0.5)
+        return link
 
     def _on_barrier_link(self, connected: bool, message: str) -> None:
         if connected:

@@ -392,3 +392,35 @@ def test_stopping_during_the_connect_ping_never_reports_connected():
     link.stop()
     assert not link.connected
     assert all(connected is False for connected, _ in rec.links)
+
+
+def test_a_replacement_link_waits_for_the_old_one_to_finish():
+    """Two links dialling one module at once get 'Device or resource busy'."""
+    gate = threading.Event()
+    opened_at = {}
+
+    class SlowOpen(FakeController):
+        def open(self):
+            gate.wait(2)                      # old link stuck in a connect
+            super().open()
+
+    old_board = SlowOpen()
+    old = BarrierLink(lambda: old_board, ack_timeout=0.3, ping_interval=60)
+    old.start()
+    time.sleep(0.1)
+    old.stop(timeout=0.05)                    # returns while old still blocked
+    assert old.is_alive()
+
+    new_board = FakeController()
+    original_open = new_board.open
+    new_board.open = lambda: (opened_at.setdefault("t", old.is_alive()), original_open())
+    rec = Recorder()
+    new = BarrierLink(lambda: new_board, listener=rec, ack_timeout=0.3,
+                      ping_interval=60, after=old)
+    new.start()
+    gate.set()
+    try:
+        assert rec.connected.wait(5)
+        assert opened_at["t"] is False        # old thread had finished first
+    finally:
+        new.stop()

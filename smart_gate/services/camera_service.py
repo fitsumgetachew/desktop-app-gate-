@@ -267,7 +267,20 @@ class CameraService(QtCore.QObject):
 
     def stop(self) -> None:
         self.worker.stop()
-        self.worker.wait(2000)
+        if not self.worker.wait(2000):
+            # Still busy (model warm-up, a blocking open). It will exit on its
+            # own, but this service is about to be replaced and deleted, so cut
+            # its signals now: an emit from the stale thread into a deleted
+            # object raises "SignalInstance object was already deleted".
+            for signal in (
+                self.worker.frame_ready,
+                self.worker.status_changed,
+                self.worker.plate_detected,
+            ):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
 
     def capture_current_frame(self):
         return self.worker.get_last_frame()
