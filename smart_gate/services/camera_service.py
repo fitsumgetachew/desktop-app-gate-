@@ -242,6 +242,10 @@ class CameraWorker(QtCore.QThread):
         return QtGui.QImage(rgb.data, width, height, bytes_per_line, QtGui.QImage.Format_RGB888).copy()
 
 
+# Workers that did not stop in time, kept alive until their thread exits.
+_LINGERING_WORKERS: set = set()
+
+
 class CameraService(QtCore.QObject):
     frame_ready = QtCore.Signal(QtGui.QImage)
     status_changed = QtCore.Signal(bool, str)
@@ -268,15 +272,15 @@ class CameraService(QtCore.QObject):
     def stop(self) -> None:
         self.worker.stop()
         if not self.worker.wait(2000):
-            # Still busy (model warm-up, a blocking open). It will exit on its
-            # own, but this service is about to be replaced and deleted, so cut
-            # its signals now: an emit from the stale thread into a deleted
-            # object raises "SignalInstance object was already deleted".
-            for signal in (
-                self.worker.frame_ready,
-                self.worker.status_changed,
-                self.worker.plate_detected,
-            ):
+            # Still busy (model warm-up, a blocking open). It exits on its own
+            # once it sees the stop flag, but this service is about to be
+            # replaced: if Python collects the QThread while it runs, its own
+            # next emit raises "SignalInstance object was already deleted"
+            # (or Qt aborts). Keep it referenced until it finishes.
+            worker = self.worker
+            _LINGERING_WORKERS.add(worker)
+            worker.finished.connect(lambda: _LINGERING_WORKERS.discard(worker))
+            for signal in (worker.frame_ready, worker.status_changed, worker.plate_detected):
                 try:
                     signal.disconnect()
                 except (RuntimeError, TypeError):
