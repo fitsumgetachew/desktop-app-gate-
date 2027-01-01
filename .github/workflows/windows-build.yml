@@ -33,10 +33,31 @@ jobs:
       - name: Self-check the packaged app
         shell: pwsh
         run: |
+          Get-ChildItem dist\smart-gate\_internal\*.dll |
+            Where-Object { $_.Name -match '^(msvcp|vcruntime|concrt|vcomp)' } |
+            ForEach-Object { "{0,-32} {1}" -f $_.Name, $_.VersionInfo.FileVersion }
           $p = Start-Process -FilePath "dist\smart-gate\smart-gate.exe" -ArgumentList "--selfcheck" -Wait -PassThru -NoNewWindow
           Get-Content dist\smart-gate\selfcheck.log
           if ($p.ExitCode -ne 0) { throw "self-check failed with exit code $($p.ExitCode)" }
           Remove-Item dist\smart-gate\selfcheck.log
+
+      - name: Collect build diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory diag | Out-Null
+          Copy-Item build\smart_gate\warn-smart_gate.txt diag\ -ErrorAction SilentlyContinue
+          Copy-Item dist\smart-gate\selfcheck.log diag\ -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse dist\smart-gate\_internal -Include *.dll,*.pyd |
+            ForEach-Object { "{0}`t{1}" -f $_.FullName.Substring((Get-Location).Path.Length + 1), $_.VersionInfo.FileVersion } |
+            Set-Content diag\dll-inventory.txt
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-diagnostics
+          path: diag
+          retention-days: 7
 
       - name: Add station files
         shell: pwsh
