@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -157,6 +158,12 @@ def _load_config_path() -> Path:
     env_path = os.environ.get("APP_CONFIG_PATH")
     if env_path:
         return Path(env_path)
+    # Packaged build (PyInstaller): the .env shipped next to the executable is
+    # the station's configuration, wherever the shortcut's working folder is.
+    if getattr(sys, "frozen", False):
+        exe_env = Path(sys.executable).resolve().parent / ".env"
+        if exe_env.exists():
+            return exe_env
     cwd_env = Path.cwd() / ".env"
     if cwd_env.exists():
         return cwd_env

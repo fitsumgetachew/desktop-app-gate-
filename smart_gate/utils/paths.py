@@ -131,6 +131,20 @@ def get_assets_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "assets"
 
 
+def get_ocr_models_dir() -> Path | None:
+    """Bundled PaddleOCR models (det/rec/cls), or None to let PaddleOCR
+    download them on first use. Bundling means a packaged station never
+    needs internet for its first plate read."""
+    folder = get_assets_dir() / "ocr"
+    if all((folder / sub / "inference.pdmodel").exists() for sub in ("det", "rec", "cls")):
+        return folder
+    return None
+
+
+def get_selfcheck_image_path() -> Path:
+    return get_assets_dir() / "selfcheck" / "plate_65326A.jpg"
+
+
 def get_alarm_sound_path() -> Path:
     """Looping siren played while a BLACKLISTED vehicle is on screen."""
     return get_assets_dir() / "sounds" / "alarm.wav"

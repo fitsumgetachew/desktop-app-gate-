@@ -343,6 +343,16 @@ class PlateRecognizer:
         except ImportError:
             raise ImportError("paddleocr is required: pip install paddleocr")
 
+        from smart_gate.utils.paths import get_ocr_models_dir
+
+        kwargs = {}
+        bundled = get_ocr_models_dir()
+        if bundled is not None:
+            kwargs = {
+                "det_model_dir": str(bundled / "det"),
+                "rec_model_dir": str(bundled / "rec"),
+                "cls_model_dir": str(bundled / "cls"),
+            }
         self._ocr = PaddleOCR(
             use_angle_cls=True,
             lang=self._config.ocr_lang,
@@ -351,8 +361,9 @@ class PlateRecognizer:
             rec_char_type="EN",
             det_db_thresh=0.3,
             det_db_box_thresh=0.5,
+            **kwargs,
         )
-        logger.info("OCR loaded: PaddleOCR v4")
+        logger.info("OCR loaded: PaddleOCR v4 (%s models)", "bundled" if bundled else "downloaded")
 
     def _preprocess(self, frame: np.ndarray):
         """Letterbox resize with CLAHE enhancement.

@@ -1721,7 +1721,64 @@ class AppWindow(QtWidgets.QMainWindow):
         event.accept()
 
 
+def selfcheck() -> int:
+    """Load the detector and OCR and read the bundled sample plate.
+
+    Run as ``smart-gate --selfcheck`` (or ``python -m smart_gate --selfcheck``)
+    on a freshly installed station: it proves the packaged models and native
+    libraries work before anyone stands at a gate. Writes selfcheck.log next
+    to the executable because a windowed build has no console.
+    """
+    import sys as _sys
+    import cv2
+    from smart_gate.services.alpr_pipeline import PlateRecognizer, PlateRecognizerConfig
+    from smart_gate.utils.paths import get_detector_model_path, get_selfcheck_image_path
+
+    lines: list[str] = []
+
+    def say(text: str) -> None:
+        lines.append(text)
+        if _sys.stdout is not None:
+            print(text, flush=True)
+
+    ok = False
+    try:
+        say(f"python {_sys.version.split()[0]}  frozen={getattr(_sys, 'frozen', False)}")
+        say(f"config: {load_config().config_path}")
+        image = cv2.imread(str(get_selfcheck_image_path()))
+        if image is None:
+            raise RuntimeError(f"sample image missing: {get_selfcheck_image_path()}")
+        recognizer = PlateRecognizer(
+            PlateRecognizerConfig(detector_path=str(get_detector_model_path()))
+        )
+        recognizer.warmup()
+        say("detector + OCR loaded")
+        result = None
+        for _ in range(4):
+            result = recognizer.process_frame(image)
+            if result is not None:
+                break
+        if result is None:
+            raise RuntimeError("pipeline produced no plate from the sample image")
+        say(f"plate read: {result.plate_number} (ocr {result.ocr_confidence:.2f})")
+        ok = result.plate_number == "65326A"
+        say("SELFCHECK " + ("OK" if ok else f"FAILED: expected 65326A"))
+    except Exception as exc:  # report, never crash silently
+        import traceback
+        say(f"SELFCHECK FAILED: {exc!r}")
+        say(traceback.format_exc())
+    try:
+        base = Path(_sys.executable).resolve().parent if getattr(_sys, "frozen", False) else Path.cwd()
+        (base / "selfcheck.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return 0 if ok else 1
+
+
 def main() -> None:
+    import sys as _sys
+    if "--selfcheck" in _sys.argv[1:]:
+        raise SystemExit(selfcheck())
     setup_logging()
     config = load_config()
 

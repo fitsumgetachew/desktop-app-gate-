@@ -1,0 +1,56 @@
+name: Windows build
+
+# Builds the Windows station bundle with PyInstaller, runs the packaged
+# self-check (detector + OCR on the sample plate), and uploads the folder as
+# a zip. Start it from the Actions tab ("Run workflow") or push a v* tag.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-windows.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt
+          pip install pyinstaller==6.11.1
+
+      - name: Build
+        run: pyinstaller --noconfirm --clean smart_gate.spec
+
+      - name: Self-check the packaged app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\smart-gate\smart-gate.exe" -ArgumentList "--selfcheck" -Wait -PassThru -NoNewWindow
+          Get-Content dist\smart-gate\selfcheck.log
+          if ($p.ExitCode -ne 0) { throw "self-check failed with exit code $($p.ExitCode)" }
+          Remove-Item dist\smart-gate\selfcheck.log
+
+      - name: Add station files
+        shell: pwsh
+        run: |
+          Copy-Item .env.example dist\smart-gate\.env
+          Copy-Item deploy\README-WINDOWS.txt dist\smart-gate\README.txt
+          Copy-Item deploy\Smart-Gate-selfcheck.cmd dist\smart-gate\
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\smart-gate -DestinationPath smart-gate-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smart-gate-windows
+          path: smart-gate-windows.zip
+          retention-days: 30

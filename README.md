@@ -282,22 +282,39 @@ reported, the decision stands, and the guard keeps manual control.
   production.
 
 ## Bundling (PyInstaller)
-Install PyInstaller:
 
-```bash
-pip install pyinstaller
+The station bundle is one folder: Qt, OpenCV, ONNX Runtime + the plate
+detector, PaddlePaddle + PaddleOCR with the OCR models, sounds and logo. No
+Python install, no internet for the first plate read.
+
+**Windows (recommended path): GitHub Actions.** Actions → *Windows build* →
+*Run workflow*, then download the `smart-gate-windows` artifact. The workflow
+installs `requirements-windows.txt`, runs PyInstaller, executes
+`smart-gate.exe --selfcheck` (must read the sample plate) and zips the folder
+with a `.env` from `.env.example`, `README.txt` and `Smart-Gate-selfcheck.cmd`.
+
+**Windows, on a Windows PC:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 ```
 
-Build on each target OS:
+**Linux / macOS:**
 
 ```bash
+pip install pyinstaller==6.11.1
 pyinstaller --noconfirm --clean smart_gate.spec
+dist/smart-gate/smart-gate --selfcheck      # SELFCHECK OK
 ```
 
 Notes:
-- Build on the target OS for best results (Windows/macOS/Linux).
-- OpenCV and PySide6 require platform-specific binaries. Ensure they are installed in the build environment.
-- For RTSP on Windows/macOS, ensure your OpenCV build has FFmpeg support.
+- `--selfcheck` loads detector + OCR and reads `assets/selfcheck/plate_65326A.jpg`;
+  it writes `selfcheck.log` next to the executable (a windowed build has no console).
+- A packaged app reads `.env` next to the executable first, then the usual
+  locations. Everything in it can also be changed in Settings.
+- `packaging/pyi_rth_paddle.py` is required: PaddlePaddle locates its native
+  libraries through `site`, which a frozen app does not initialise.
+- Build on the target OS. The bundle is large (~1.2 GB); PaddlePaddle is most of it.
 
 ## Camera Selection Notes
 - USB cameras use `CAMERA_INDEX`. You may need to try `0`, `1`, etc.
